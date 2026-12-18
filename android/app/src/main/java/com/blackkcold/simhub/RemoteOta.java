@@ -202,27 +202,31 @@ public final class RemoteOta {
         }
         try{
             LocalStore store=LocalStore.get(c);
-            if(store.isCommandAckConfirmed(id,state)){
-                if(id.equals(p.getString(ACK_COMMAND,""))&&state.equals(p.getString(ACK_STATE,"")))
-                    p.edit().putBoolean(ACK_PENDING,false).putString(ACK_PHASE,"confirmed").putLong(ACK_UPDATED,now).commit();
-                return false;
+            // Hold the store monitor across the check/read/write sequence so a
+            // concurrent state or ACK transition cannot invalidate the decision.
+            synchronized(store){
+                if(store.isCommandAckConfirmed(id,state)){
+                    if(id.equals(p.getString(ACK_COMMAND,""))&&state.equals(p.getString(ACK_STATE,"")))
+                        p.edit().putBoolean(ACK_PENDING,false).putString(ACK_PHASE,"confirmed").putLong(ACK_UPDATED,now).commit();
+                    return false;
+                }
+                String current=store.commandState(id);
+                if(current==null){
+                    // Orphaned local journal (for example synthetic cancellation) has
+                    // no Relay command row to acknowledge.
+                    if(id.equals(p.getString(ACK_COMMAND,""))&&state.equals(p.getString(ACK_STATE,"")))
+                        p.edit().putBoolean(ACK_PENDING,false).putString(ACK_PHASE,"no_command").putLong(ACK_UPDATED,now).commit();
+                    return false;
+                }
+                JSONObject result;
+                try{result=new JSONObject(p.getString(ACK_RESULT,"{}"));}catch(Exception invalid){result=new JSONObject();}
+                store.finishCommandAndQueueAck(id,state,result);
+                if(store.isCommandAckConfirmed(id,state)){
+                    if(id.equals(p.getString(ACK_COMMAND,""))&&state.equals(p.getString(ACK_STATE,"")))
+                        p.edit().putBoolean(ACK_PENDING,false).putString(ACK_PHASE,"confirmed").putLong(ACK_UPDATED,now).commit();
+                }else if(id.equals(p.getString(ACK_COMMAND,""))&&state.equals(p.getString(ACK_STATE,"")))
+                    p.edit().putString(ACK_PHASE,"queued").putLong(ACK_UPDATED,now).commit();
             }
-            String current=store.commandState(id);
-            if(current==null){
-                // Orphaned local journal (for example synthetic cancellation) has
-                // no Relay command row to acknowledge.
-                if(id.equals(p.getString(ACK_COMMAND,""))&&state.equals(p.getString(ACK_STATE,"")))
-                    p.edit().putBoolean(ACK_PENDING,false).putString(ACK_PHASE,"no_command").putLong(ACK_UPDATED,now).commit();
-                return false;
-            }
-            JSONObject result;
-            try{result=new JSONObject(p.getString(ACK_RESULT,"{}"));}catch(Exception invalid){result=new JSONObject();}
-            store.finishCommandAndQueueAck(id,state,result);
-            if(store.isCommandAckConfirmed(id,state)){
-                if(id.equals(p.getString(ACK_COMMAND,""))&&state.equals(p.getString(ACK_STATE,"")))
-                    p.edit().putBoolean(ACK_PENDING,false).putString(ACK_PHASE,"confirmed").putLong(ACK_UPDATED,now).commit();
-            }else if(id.equals(p.getString(ACK_COMMAND,""))&&state.equals(p.getString(ACK_STATE,"")))
-                p.edit().putString(ACK_PHASE,"queued").putLong(ACK_UPDATED,now).commit();
             // Never enqueue an immediate reschedule from inside a running sync
             // job: an offline pending ACK would otherwise trigger an endless
             // DIRTY -> scheduleNow -> syncCycle feedback loop ignoring backoff.

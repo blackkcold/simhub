@@ -63,10 +63,10 @@ class SimhubLabCliTests(unittest.TestCase):
 
     def test_bootstrap_dry_run_reports_actions_without_creating_state(self):
         with tempfile.TemporaryDirectory() as td:
-            # Keep the outer lab's Gradle tools off PATH so this test is deterministic
-            # when invoked by `simhub_lab.py python`.
-            env = {**os.environ, "SIMHUB_LAB_DIR": td,
-                   "PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"}
+            # Ignore host-installed SDK/Gradle tools so missing-tool dry-run
+            # reporting is deterministic on both local machines and CI runners.
+            env = {**os.environ, "SIMHUB_LAB_DIR": td, "SIMHUB_LAB_ISOLATE": "1",
+                   "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
             result = subprocess.run([sys.executable, str(CLI), "bootstrap", "--dry-run", "--with-gradle", "--with-emulator", "--install-flock", "--json"],
                                     capture_output=True, text=True, env=env, timeout=60)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -74,6 +74,8 @@ class SimhubLabCliTests(unittest.TestCase):
             self.assertIn("actions", payload)
             self.assertIn("gradle", payload["actions"])
             self.assertIn("emulator", payload["actions"])
+            self.assertFalse((Path(td) / "venv").exists())
+            self.assertFalse((Path(td) / "tools").exists())
 
     def test_relay_stop_and_clean_emit_single_json_documents(self):
         with tempfile.TemporaryDirectory() as td:

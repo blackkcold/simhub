@@ -111,7 +111,14 @@ public final class PairingManager {
         String id=cfg.pendingPairId();
         if(id.isBlank())return;
         String bearer=cfg.pendingPairToken(),proof=cfg.pendingPairProof();
-        if(bearer==null||proof==null)throw new SecurityException("Incomplete local pairing journal");
+        if(bearer==null||proof==null){
+            // Clearing secrets precedes the pending-id commit. If the process
+            // died between them, the server completion already succeeded; finish
+            // local cleanup instead of retrying forever with missing secrets.
+            AppLogger.w(c,"Pairing","Pending pairing completion secrets already cleared");
+            cfg.clearPairCompletion();
+            return;
+        }
         ApiClient.pairingRequest(c,cfg.server(),"POST","/api/v1/pairings/"+id+"/complete",new JSONObject().put("proof",proof),bearer);
         cfg.clearPairCompletion();
     }

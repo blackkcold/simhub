@@ -5,6 +5,7 @@ import {NotificationCenter} from './notifications.js';
 import {bindNotificationUI} from './notification-ui.js';
 import {tr, applyI18n, getLocale, setLocale, localizeMessage} from './i18n.js';
 import {IntentJournal, SendCoordinator} from './send-intents.js';
+import {renderOperationsPanel} from './operations-center.js';
 import {VaultSettingsClient} from './vault-settings.js';
 import {LocalHistoryIndex, HistoryLoadBudget, normalizeSearch, eventSearchId, summarizeHistoryCoverage} from './history-search.js';
 import {HistoryBackfill, HISTORY_PAGE_SIZE, validateHistoryPage} from './history-backfill.js';
@@ -66,6 +67,7 @@ const eventIds=new Set();
 let securityEpoch=0;
 let eventDataGeneration=0;
 let intentJournal=null,sendCoordinator=null,recentCommands=[];
+let serverOperations=[],operationJournalFilter={type:'all',state:'all',query:''},operationJournalRequestSeq=0;
 const vaultLockChannel=typeof BroadcastChannel==='function'?new BroadcastChannel('simhub-vault-lock-v1'):null;
 const deviceKeyCache=new Map();
 const titleKeys={inbox:['title_inbox','subtitle_inbox'],send:['title_send','subtitle_send'],devices:['title_devices','subtitle_devices'],settings:['title_settings','subtitle_settings']};
@@ -599,7 +601,8 @@ function purgeSensitiveUI(){
   const dialog=$('diagnosticsDialog');if(dialog?.open)dialog.close();
   const stepup=$('stepupDialog');if(stepup?.open){stepup.dispatchEvent(new Event('cancel',{cancelable:true}));if(stepup.open)stepup.close();}
   const operations=$('commandActivity');if(operations)operations.replaceChildren();
-  for(const id of ['sendIntentList','replyDraftStatus','backupStatus','metadataSyncStatus','updateStatus','updateAgentHelp','historyCoverage','historyExplanation','historyNodeCoverage'])$(id)?.replaceChildren();
+  for(const id of ['sendIntentList','operationJournalList','replyDraftStatus','backupStatus','metadataSyncStatus','updateStatus','updateAgentHelp','historyCoverage','historyExplanation','historyNodeCoverage'])$(id)?.replaceChildren();
+  for(const id of ['operationSearch','operationTypeFilter','operationStateFilter']){const el=$(id);if(el)if('value' in el)el.value='';}
   const lifecycle=$('lifecycleHistory');if(lifecycle)lifecycle.replaceChildren();
   const badge=$('smsUnreadBadge');if(badge){badge.textContent='';badge.hidden=true;}
   if($('notifyHistoryList'))$('notifyHistoryList').replaceChildren();
@@ -610,6 +613,7 @@ function lockVault(broadcast=true){
   securityEpoch++;androidNativePage=0;
   clearHistoryState();
   intentJournal?.close();intentJournal=null;sendCoordinator=null;recentCommands=[];
+  serverOperations=[];operationJournalFilter={type:'all',state:'all',query:''};
   vaultSettingsClient?.close();vaultSettingsClient=null;channelAliases={};remoteSettingsAvailable=true;
   if(androidShell&&window.SimHubNativeInbox?.postMessage)
     window.SimHubNativeInbox.postMessage(JSON.stringify({type:'locked'}));
@@ -1703,12 +1707,53 @@ async function renderSendCenter(){
     const recent=recentCommands.find(c=>String(c.id||c.commandId)===item.id&&c.deviceId===item.deviceId);
     const state=recent?.state||item.state;
     const retry=['prepared','submitting','uncertain'].includes(item.phase)&&item.outer.expiresAt>Date.now()/1000;
-    const archive=item.phase==='observed'&&['sent','delivered','succeeded','failed','rejected','expired'].includes(item.state);
-    return '<article class="send-intent"><div><strong>'+escapeHtml(item.payload.to)+'</strong><p class="hint">'+escapeHtml(deviceName(item.deviceId))+' · '+escapeHtml(item.payload.channelId)+' · v'+Number(item.payload.channelRevision)+' · '+fmtTime(item.createdAt)+'</p><p role="status">'+escapeHtml(sendStateLabel(state))+'</p><small class="hint">'+escapeHtml(item.id)+'</small></div><div class="row wrap"><button class="ghost mini" data-intent-action="check" data-id="'+escapeHtml(item.id)+'">'+(zh?'核对状态':'Check status')+'</button>'+(retry?'<button class="ghost mini" data-intent-action="retry" data-id="'+escapeHtml(item.id)+'">'+(zh?'继续原请求':'Resume same request')+'</button>':'')+(archive?'<button class="ghost mini" data-intent-action="archive" data-id="'+escapeHtml(item.id)+'">'+(zh?'归档本机记录':'Archive local record')+'</button>':'')+'</div></article>';
+    const terminal=item.phase==='observed'&&['sent','delivered','succeeded','failed','rejected','expired'].includes(item.state);
+    const unresolvedExpired=item.state==='expired_unconfirmed';
+    const archive=terminal||unresolvedExpired;
+    const archiveLabel=unresolvedExpired?(zh?'关闭待核对记录':'Close unresolved record'):(zh?'归档本机记录':'Archive local record');
+    return '<article class="send-intent"><div><strong>'+escapeHtml(item.payload.to)+'</strong><p class="hint">'+escapeHtml(deviceName(item.deviceId))+' · '+escapeHtml(item.payload.channelId)+' · v'+Number(item.payload.channelRevision)+' · '+fmtTime(item.createdAt)+'</p><p role="status">'+escapeHtml(sendStateLabel(state))+'</p><small class="hint">'+escapeHtml(item.id)+'</small></div><div class="row wrap"><button class="ghost mini" data-intent-action="check" data-id="'+escapeHtml(item.id)+'">'+(zh?'核对状态':'Check status')+'</button>'+(retry?'<button class="ghost mini" data-intent-action="retry" data-id="'+escapeHtml(item.id)+'">'+(zh?'继续原请求':'Resume same request')+'</button>':'')+(archive?'<button class="ghost mini'+(unresolvedExpired?' danger':'')+'" data-intent-action="archive"'+(unresolvedExpired?' data-confirm="1"':'')+' data-id="'+escapeHtml(item.id)+'">'+escapeHtml(archiveLabel)+'</button>':'')+'</div></article>';
   }).join(''):'<p class="hint">'+(zh?'暂无本机发送记录。草稿和发送意图均加密保存在此浏览器。':'No local sends. Drafts and send intents are encrypted in this browser.')+'</p>';
+  await loadOperationJournal(epoch);
+}
+async function loadOperationJournal(epoch=securityEpoch){
+  const box=$('operationJournalList');if(!box||!vaultKey)return;
+  const requestSeq=++operationJournalRequestSeq;
+  try{
+    const data=await api('/api/v1/operations?limit=50');
+    if(requestSeq!==operationJournalRequestSeq||epoch!==securityEpoch||!vaultKey)return;
+    serverOperations=Array.isArray(data.operations)?data.operations:[];
+    renderOperationJournal();
+  }catch(error){
+    if(requestSeq!==operationJournalRequestSeq||epoch!==securityEpoch||!vaultKey)return;
+    serverOperations=[];
+    const zh=getLocale()==='zh-CN';
+    box.innerHTML='<div class="operation-empty"><strong>'+escapeHtml(zh?'操作日志暂不可用':'Operation journal unavailable')+'</strong><p>'+escapeHtml(zh?'当前 Relay 可能为旧版本或暂时离线；本机记录仍可正常使用。':'This Relay may be older or offline; local records remain available.')+'</p></div>';
+  }
+}
+function renderOperationJournal(){
+  const box=$('operationJournalList');if(!box)return;
+  // A refreshed list may no longer contain the previously selected value;
+  // reset visibly instead of filtering on an option the select cannot show.
+  if(operationJournalFilter.type!=='all'&&!serverOperations.some(op=>op.type===operationJournalFilter.type))operationJournalFilter.type='all';
+  if(operationJournalFilter.state!=='all'&&!serverOperations.some(op=>op.state===operationJournalFilter.state))operationJournalFilter.state='all';
+  box.innerHTML=renderOperationsPanel(serverOperations,{locale:getLocale(),escapeHtml,fmtTime,
+    type:operationJournalFilter.type,state:operationJournalFilter.state,query:operationJournalFilter.query});
+  const search=$('operationSearch');
+  if(search){
+    let composing=false;
+    const applySearch=()=>{const value=search.value;operationJournalFilter.query=value;const pos=search.selectionStart;renderOperationJournal();const fresh=$('operationSearch');if(fresh){fresh.focus();fresh.setSelectionRange(pos,pos);}};
+    search.oncompositionstart=()=>{composing=true;};
+    search.oncompositionend=()=>{composing=false;applySearch();};
+    search.oninput=()=>{if(!composing)applySearch();};
+  }
+  const typeSelect=$('operationTypeFilter');
+  if(typeSelect)typeSelect.onchange=e=>{operationJournalFilter.type=e.target.value;renderOperationJournal();};
+  const stateSelect=$('operationStateFilter');
+  if(stateSelect)stateSelect.onchange=e=>{operationJournalFilter.state=e.target.value;renderOperationJournal();};
 }
 async function handleSendIntent(button){
   const coordinator=ensureSendCoordinator(),id=button.dataset.id;
+  if(button.dataset.confirm==='1'&&!confirm(getLocale()==='zh-CN'?'该记录已过期且服务器结果未确认。关闭只会移除本机副本，不会删除节点或短信证据。确认关闭？':'This local record expired with an unconfirmed server outcome. Closing removes only the local copy, not node evidence. Close it?'))return;
   button.disabled=true;
   try{
     if(button.dataset.intentAction==='archive')await intentJournal.archive(id);
@@ -2309,7 +2354,7 @@ function wire(){
   $('sendBtn').onclick=()=>sendSms().catch(e=>toast(e.message));
   $('openSendCenter').onclick=()=>{$('sendCenterDialog').showModal();renderSendCenter().catch(e=>toast(e.message));};
   $('closeSendCenter').onclick=()=>$('sendCenterDialog').close();
-  $('refreshSendCenter').onclick=()=>loadCommandActivity().catch(e=>toast(e.message));
+  $('refreshSendCenter').onclick=()=>loadCommandActivity().then(()=>renderSendCenter()).catch(e=>toast(e.message));
   $('sendIntentList').onclick=e=>{const b=e.target.closest('[data-intent-action]');if(b)handleSendIntent(b).catch(err=>toast(err.message));};
   $('controllerConnectBtn').onclick=()=>{openControllerConnect();refreshControllerRequests().catch(e=>toast(e.message));};
   $('controllerApprovalRefresh').onclick=()=>refreshControllerRequests().catch(e=>toast(e.message));

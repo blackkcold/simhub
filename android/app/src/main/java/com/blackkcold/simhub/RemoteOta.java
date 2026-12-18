@@ -16,6 +16,12 @@ import org.json.JSONObject;
 public final class RemoteOta {
     private static final String PREF="simhub_remote_ota_v1";
     private static final String COMMAND="command";
+    private static final String ACK_PENDING="ackPending";
+    private static final String ACK_COMMAND="ackCommandId";
+    private static final String ACK_STATE="ackTerminalState";
+    private static final String ACK_RESULT="ackResult";
+    private static final String ACK_PHASE="ackPhase";
+    private static final String ACK_UPDATED="ackUpdatedAt";
     private static final String PROCESS=java.util.UUID.randomUUID().toString();
     private RemoteOta(){}
     private static SharedPreferences prefs(Context c){return c.getApplicationContext().getSharedPreferences(PREF,Context.MODE_PRIVATE);}
@@ -165,16 +171,77 @@ public final class RemoteOta {
     private static synchronized void finish(Context c,String status,String reason){
         SharedPreferences p=prefs(c);
         String id=p.getString(COMMAND,"");
-        p.edit().putString("stage",status).putString("error",reason)
-          .putLong("updatedAt",System.currentTimeMillis()/1000).commit();
+        JSONObject result=new JSONObject();
+        try{if(reason!=null&&!reason.isEmpty())result.put("reason",reason);}catch(Exception ignored){}
+        long now=System.currentTimeMillis()/1000;
+        // Persist the terminal stage AND its pending ACK evidence in the same
+        // commit. Startup/sync recovery can then finish LocalStore idempotently
+        // if the process dies before finishCommandAndQueueAck runs.
+        SharedPreferences.Editor edit=p.edit().putString("stage",status).putString("error",reason==null?"":reason)
+            .putLong("updatedAt",now);
+        if(!id.isBlank()){
+            edit.putBoolean(ACK_PENDING,true).putString(ACK_COMMAND,id).putString(ACK_STATE,status)
+                .putString(ACK_RESULT,result.toString()).putString(ACK_PHASE,"pending").putLong(ACK_UPDATED,now);
+        }
+        if(!edit.commit())throw new IllegalStateException("ota_journal_unavailable");
         dirty(c);
         if(!id.isBlank()){
-            try {
-                JSONObject result=new JSONObject();
-                if(!reason.isEmpty())result.put("reason",reason);
-                LocalStore store=LocalStore.get(c);
-                store.finishCommandAndQueueAck(id,status,result);
-            }catch(Exception e){AppLogger.e(c,"RemoteOTA","Unable to persist OTA acknowledgement",e);}
+            try{recoverTerminalAck(c);}
+            catch(Exception e){AppLogger.e(c,"RemoteOTA","Unable to persist OTA acknowledgement",e);}
+        }
+    }
+    /** Idempotently finishes a terminal OTA command ACK after process death. */
+    static synchronized boolean recoverTerminalAck(Context c){
+        SharedPreferences p=prefs(c);
+        if(!p.getBoolean(ACK_PENDING,false))return false;
+        String id=p.getString(ACK_COMMAND,""),state=p.getString(ACK_STATE,"");
+        long now=System.currentTimeMillis()/1000;
+        if(id.isBlank()||state.isBlank()){
+            p.edit().putBoolean(ACK_PENDING,false).putString(ACK_PHASE,"invalid").putLong(ACK_UPDATED,now).commit();
+            return false;
+        }
+        try{
+            LocalStore store=LocalStore.get(c);
+            if(store.isCommandAckConfirmed(id,state)){
+                if(id.equals(p.getString(ACK_COMMAND,""))&&state.equals(p.getString(ACK_STATE,"")))
+                    p.edit().putBoolean(ACK_PENDING,false).putString(ACK_PHASE,"confirmed").putLong(ACK_UPDATED,now).commit();
+                return false;
+            }
+            String current=store.commandState(id);
+            if(current==null){
+                // Orphaned local journal (for example synthetic cancellation) has
+                // no Relay command row to acknowledge.
+                if(id.equals(p.getString(ACK_COMMAND,""))&&state.equals(p.getString(ACK_STATE,"")))
+                    p.edit().putBoolean(ACK_PENDING,false).putString(ACK_PHASE,"no_command").putLong(ACK_UPDATED,now).commit();
+                return false;
+            }
+            JSONObject result;
+            try{result=new JSONObject(p.getString(ACK_RESULT,"{}"));}catch(Exception invalid){result=new JSONObject();}
+            store.finishCommandAndQueueAck(id,state,result);
+            if(store.isCommandAckConfirmed(id,state)){
+                if(id.equals(p.getString(ACK_COMMAND,""))&&state.equals(p.getString(ACK_STATE,"")))
+                    p.edit().putBoolean(ACK_PENDING,false).putString(ACK_PHASE,"confirmed").putLong(ACK_UPDATED,now).commit();
+            }else if(id.equals(p.getString(ACK_COMMAND,""))&&state.equals(p.getString(ACK_STATE,"")))
+                p.edit().putString(ACK_PHASE,"queued").putLong(ACK_UPDATED,now).commit();
+            // Never enqueue an immediate reschedule from inside a running sync
+            // job: an offline pending ACK would otherwise trigger an endless
+            // DIRTY -> scheduleNow -> syncCycle feedback loop ignoring backoff.
+            if(!SyncJobService.isRunning())SyncJobService.scheduleNow(c);
+            return true;
+        }catch(Exception e){
+            AppLogger.e(c,"RemoteOTA","Terminal acknowledgement recovery deferred",e);
+            if(!SyncJobService.isRunning())SyncJobService.scheduleNow(c);
+            return false;
+        }
+    }
+    /** Called after ApiClient durably confirms an ACK upload to clear local evidence. */
+    static void onCommandAckUploaded(Context c,String id,String state){
+        synchronized(RemoteOta.class){
+            SharedPreferences p=prefs(c);
+            if(!p.getBoolean(ACK_PENDING,false))return;
+            if(!id.equals(p.getString(ACK_COMMAND,""))||!state.equals(p.getString(ACK_STATE,"")))return;
+            p.edit().putBoolean(ACK_PENDING,false).putString(ACK_PHASE,"confirmed")
+                .putLong(ACK_UPDATED,System.currentTimeMillis()/1000).commit();
         }
     }
     public static void fail(Context c,String reason){finish(c,"failed",reason);}
@@ -184,9 +251,30 @@ public final class RemoteOta {
     /** Check the real package version at every startup, sync and installer callback.
      * Never interpret a submitted PackageInstaller session as installation success. */
     public static synchronized void reconcileInstalledVersion(Context c){
+        recoverTerminalAck(c);
         SharedPreferences p=prefs(c);
         int expected=p.getInt("targetCode",0);
         String status=p.getString("stage","idle");
+        // Upgrade recovery for a terminal journal written before the durable
+        // ACK marker existed: if LocalStore still has the claim, rebuild evidence.
+        if(RemoteOtaPolicy.terminal(status)&&!p.getBoolean(ACK_PENDING,false)){
+            String commandId=p.getString(COMMAND,"");
+            if(!commandId.isBlank()){
+                try{
+                    LocalStore store=LocalStore.get(c);
+                    if("claimed".equals(store.commandState(commandId))){
+                        JSONObject legacyResult=new JSONObject();
+                        String legacyError=p.getString("error","");
+                        if(!legacyError.isEmpty())legacyResult.put("reason",legacyError);
+                        long stamp=System.currentTimeMillis()/1000;
+                        p.edit().putBoolean(ACK_PENDING,true).putString(ACK_COMMAND,commandId)
+                            .putString(ACK_STATE,status).putString(ACK_RESULT,legacyResult.toString())
+                            .putString(ACK_PHASE,"pending").putLong(ACK_UPDATED,stamp).commit();
+                        recoverTerminalAck(c);
+                    }
+                }catch(Exception e){AppLogger.e(c,"RemoteOTA","Legacy terminal acknowledgement recovery deferred",e);}
+            }
+        }
         if("idle".equals(status)||RemoteOtaPolicy.terminal(status))return;
         int installed=installedVersionCode(c);
         if(RemoteOtaPolicy.installedMatchesTarget(installed,expected,status)){

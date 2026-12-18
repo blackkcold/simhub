@@ -4,6 +4,7 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import java.security.SecureRandom;
 import java.util.Arrays;
+import java.util.UUID;
 
 public final class AgentConfig {
     private static final String PREF="simhub_config";
@@ -11,20 +12,28 @@ public final class AgentConfig {
     private static final String SECRET_PENDING_DEVICE_TOKEN="pending_device_token";
     private static final String SECRET_VAULT_KEY="vault_key";
     private static final String SECRET_NODE_KEY="node_key";
+    private static final String SECRET_NODE_KEY_BUNDLE="node_key_bundle_v2";
     private static final String SECRET_LOCAL_QUEUE_KEY="local_queue_key";
     private final SharedPreferences prefs;
     private final SecretStore secrets;
 
     public AgentConfig(Context c){prefs=c.getSharedPreferences(PREF,Context.MODE_PRIVATE);secrets=new SecretStore(c);}
     public String pendingPairId(){return prefs.getString("pending_pair_id","");}
-    public String pendingPairToken(){try{return secrets.getString("pending_pair_token");}catch(Exception e){return null;}}
-    public String pendingPairProof(){try{return secrets.getString("pending_pair_proof");}catch(Exception e){return null;}}
+    public String pendingPairToken()throws Exception{return secrets.getString("pending_pair_token");}
+    public String pendingPairProof()throws Exception{return secrets.getString("pending_pair_proof");}
     public void stagePairCompletion(String id,String token,String proof)throws Exception{
         secrets.putString("pending_pair_token",token);
         secrets.putString("pending_pair_proof",proof);
         if(!prefs.edit().putString("pending_pair_id",id).commit())throw new IllegalStateException("Unable to commit pairing journal");
     }
-    public void clearPairCompletion(){prefs.edit().remove("pending_pair_id").apply();secrets.remove("pending_pair_token");secrets.remove("pending_pair_proof");}
+    public void clearPairCompletion(){
+        // Remove secrets first so a crash never leaves orphan pair credentials;
+        // completePending treats a missing pair journal secret as already completed.
+        secrets.remove("pending_pair_token");
+        secrets.remove("pending_pair_proof");
+        if(!prefs.edit().remove("pending_pair_id").commit())
+            throw new IllegalStateException("Unable to commit pairing journal completion");
+    }
     /** These lifecycle states must not be inferred from isEnrolled(): a reset still owns credentials. */
     public enum EnrollmentState { UNPAIRED, ACTIVE, RESET_PENDING, RECOVERY }
     public EnrollmentState enrollmentState(){
@@ -35,19 +44,39 @@ public final class AgentConfig {
     public boolean isEnrolled(){return enrollmentState()==EnrollmentState.ACTIVE;}
     public boolean resetPending(){return prefs.getBoolean("reset_pending",false);}
     public boolean resetRecoveryRequired(){return prefs.getBoolean("reset_recovery_required",false);}
-    public void markResetRecoveryRequired(){prefs.edit().putBoolean("reset_recovery_required",true).apply();}
-    public void retryPendingReset(){prefs.edit().remove("reset_recovery_required").apply();resetSyncBackoff();}
+    public void markResetRecoveryRequired(){
+        if(!prefs.edit().putBoolean("reset_recovery_required",true).commit())
+            throw new IllegalStateException("Unable to persist reset recovery state");
+    }
+    public void retryPendingReset(){
+        if(!prefs.edit().remove("reset_recovery_required").remove("sync_backoff_failures").remove("next_sync_allowed_at").commit())
+            throw new IllegalStateException("Unable to persist reset retry state");
+    }
     public boolean remoteResetNotified(){return prefs.getBoolean("remote_reset_notified",false);}
-    public void markRemoteResetNotified(){prefs.edit().putBoolean("remote_reset_notified",true).apply();}
+    public void markRemoteResetNotified(){
+        if(!prefs.edit().putBoolean("remote_reset_notified",true).commit())
+            throw new IllegalStateException("Unable to persist remote reset notification state");
+    }
     public boolean remoteResetPending(){return prefs.getBoolean("remote_reset_pending",false);}
-    public void markRemoteResetPending(){markResetPending();prefs.edit().putBoolean("remote_reset_pending",true).apply();}
-    public void markResetPending(){prefs.edit().putBoolean("reset_pending",true).remove("reset_recovery_required").apply();resetSyncBackoff();}
+    public void markRemoteResetPending(){
+        if(!prefs.edit().putBoolean("reset_pending",true).putBoolean("remote_reset_pending",true)
+                .remove("reset_recovery_required").remove("sync_backoff_failures").remove("next_sync_allowed_at").commit())
+            throw new IllegalStateException("Unable to persist pending reset state");
+    }
+    public void markResetPending(){
+        if(!prefs.edit().putBoolean("reset_pending",true).remove("reset_recovery_required")
+                .remove("sync_backoff_failures").remove("next_sync_allowed_at").commit())
+            throw new IllegalStateException("Unable to persist pending reset state");
+    }
     public String server(){return prefs.getString("server","");}
     public String deviceId(){return prefs.getString("device_id","");}
     public String enrollmentGeneration(){return prefs.getString("enrollment_generation","legacy");}
     public String deviceName(){return prefs.getString("device_name","Android SIM Node");}
     public boolean alwaysOn(){return prefs.getBoolean("always_on",false);}
-    public void setAlwaysOn(boolean v){prefs.edit().putBoolean("always_on",v).apply();}
+    public void setAlwaysOn(boolean v){
+        if(!prefs.edit().putBoolean("always_on",v).commit())
+            throw new IllegalStateException("Unable to persist always-on preference");
+    }
     public boolean dataFallbackEnabled(){return prefs.getBoolean("data_fallback_enabled",false);}
     public String dataFallbackChannel(){return prefs.getString("data_fallback_channel","");}
     public long dataFallbackRevision(){return prefs.getLong("data_fallback_revision",0);}
@@ -165,32 +194,149 @@ public final class AgentConfig {
     public String deviceToken(){try{return secrets.getString(SECRET_DEVICE_TOKEN);}catch(Exception e){return null;}}
     public long tokenIssuedAt(){return prefs.getLong("token_issued_at",0);}
     public boolean tokenRotationPending(){return prefs.getBoolean("token_rotation_pending",false);}
-    public String pendingDeviceToken(){try{return secrets.getString(SECRET_PENDING_DEVICE_TOKEN);}catch(Exception e){return null;}}
+    public String pendingDeviceToken(){
+        if(!prefs.getBoolean("token_rotation_pending",false))return null;
+        try{return secrets.getString(SECRET_PENDING_DEVICE_TOKEN);}catch(Exception e){return null;}
+    }
     public long pendingTokenExpiresAt(){return prefs.getLong("pending_token_expires_at",0);}
+    public long tokenRotationStagedAt(){return prefs.getLong("token_rotation_staged_at",0);}
+    public String tokenRotationLastResult(){return prefs.getString("token_rotation_last_result","");}
+    public long tokenRotationLastResultAt(){return prefs.getLong("token_rotation_last_result_at",0);}
+    /** Metadata-only local evidence; never includes the candidate or active secret. */
+    public org.json.JSONObject tokenRotationEvidence(){
+        org.json.JSONObject out=new org.json.JSONObject();
+        try{
+            out.put("tokenIssuedAt",tokenIssuedAt())
+                .put("pendingTokenRotation",tokenRotationPending())
+                .put("pendingTokenExpiresAt",tokenRotationPending()?pendingTokenExpiresAt():0)
+                .put("stagedAt",tokenRotationStagedAt())
+                .put("lastResult",tokenRotationLastResult())
+                .put("lastResultAt",tokenRotationLastResultAt());
+        }catch(Exception ignored){}
+        return out;
+    }
+    public void recordTokenRotationResult(String result){
+        String safe=safeError(result);
+        if(!prefs.edit().putString("token_rotation_last_result",safe)
+                .putLong("token_rotation_last_result_at",System.currentTimeMillis()/1000).commit())
+            throw new IllegalStateException("Unable to persist device-token rotation evidence");
+    }
     public void stageDeviceToken(String token,long expiresAt)throws Exception{
         secrets.putString(SECRET_PENDING_DEVICE_TOKEN,token);
-        if(!prefs.edit().putBoolean("token_rotation_pending",true).putLong("pending_token_expires_at",expiresAt).commit())
+        long now=System.currentTimeMillis()/1000;
+        // Candidate expiry and local result evidence contain metadata only; the
+        // token itself stays in the Keystore-protected SecretStore.
+        if(!prefs.edit().putBoolean("token_rotation_pending",true)
+                .putLong("pending_token_expires_at",expiresAt)
+                .putLong("token_rotation_staged_at",now)
+                .putString("token_rotation_last_result","staged")
+                .putLong("token_rotation_last_result_at",now).commit()){
+            try{secrets.remove(SECRET_PENDING_DEVICE_TOKEN);}catch(Exception ignored){}
             throw new IllegalStateException("Unable to persist device-token recovery journal");
+        }
     }
     public void discardPendingDeviceToken(){
-        if(!prefs.edit().putBoolean("token_rotation_pending",false).remove("pending_token_expires_at").commit())
-            throw new IllegalStateException("Unable to clear device-token recovery journal");
+        // Remove the candidate secret first. If the process dies before the flag
+        // clears, recovery observes the missing candidate and clears the journal
+        // without promoting the unverified candidate.
         secrets.remove(SECRET_PENDING_DEVICE_TOKEN);
+        long now=System.currentTimeMillis()/1000;
+        if(!prefs.edit().putBoolean("token_rotation_pending",false)
+                .remove("pending_token_expires_at")
+                .putString("token_rotation_last_result","discarded_after_verification")
+                .putLong("token_rotation_last_result_at",now).commit())
+            throw new IllegalStateException("Unable to clear device-token recovery journal");
+    }
+    /** Recovery path when a crash left the pending flag set without its Keystore candidate. */
+    public void clearPendingDeviceTokenJournal(String result){
+        long now=System.currentTimeMillis()/1000;
+        if(!prefs.edit().putBoolean("token_rotation_pending",false)
+                .remove("pending_token_expires_at")
+                .putString("token_rotation_last_result",safeError(result))
+                .putLong("token_rotation_last_result_at",now).commit())
+            throw new IllegalStateException("Unable to clear device-token recovery journal");
+        try{secrets.remove(SECRET_PENDING_DEVICE_TOKEN);}catch(Exception ignored){}
     }
     public void commitDeviceToken(long issuedAt)throws Exception{
         String pending=pendingDeviceToken();
         if(pending==null||pending.isBlank())throw new IllegalStateException("Pending device token missing");
         secrets.putString(SECRET_DEVICE_TOKEN,pending);
+        long now=System.currentTimeMillis()/1000;
         // Clear the journal only after the active credential is durable. If the
         // process dies before this commit, the retained candidate can be retried.
-        if(!prefs.edit().putLong("token_issued_at",issuedAt).putBoolean("token_rotation_pending",false).remove("pending_token_expires_at").commit())
+        if(!prefs.edit().putLong("token_issued_at",issuedAt)
+                .putBoolean("token_rotation_pending",false).remove("pending_token_expires_at")
+                .putString("token_rotation_last_result","committed")
+                .putLong("token_rotation_last_result_at",now).commit())
             throw new IllegalStateException("Unable to commit device-token recovery journal");
         secrets.remove(SECRET_PENDING_DEVICE_TOKEN);
     }
     public byte[] vaultKey(){try{return secrets.getBytes(SECRET_VAULT_KEY);}catch(Exception e){return null;}}
-    public byte[] nodeKey(){try{return secrets.getBytes(SECRET_NODE_KEY);}catch(Exception e){return null;}}
-    public String nodeKeyId(){return prefs.getString("node_key_id","");}
-    public boolean hasIndependentNodeKey(){byte[] k=nodeKey();return k!=null&&k.length==32&&!nodeKeyId().isBlank();}
+    public byte[] nodeKey(){NodeKeyRecord record=readNodeKeyRecord();return record==null?null:record.key;}
+    public String nodeKeyId(){
+        NodeKeyRecord record=readNodeKeyRecord();
+        return record==null?prefs.getString("node_key_id",""):record.keyId;
+    }
+    public boolean hasIndependentNodeKey(){
+        NodeKeyRecord record=readNodeKeyRecord();
+        return record!=null&&record.key.length==32&&!record.keyId.isBlank();
+    }
+    private static final class NodeKeyRecord {
+        final byte[] key;final String keyId;
+        NodeKeyRecord(byte[] key,String keyId){this.key=key;this.keyId=keyId;}
+    }
+    private synchronized void writeNodeKeyBundle(String keyId,byte[] key)throws Exception{
+        // A single Keystore-wrapped record keeps the key and its fingerprint
+        // consistent across crashes. The preference mirror is only a cache.
+        secrets.putString(SECRET_NODE_KEY_BUNDLE,keyId+"\n"+CryptoBox.b64(key));
+    }
+    private synchronized NodeKeyRecord readNodeKeyRecord(){
+        try{
+            String bundle=secrets.getString(SECRET_NODE_KEY_BUNDLE);
+            if(bundle!=null&&!bundle.isBlank()){
+                int sep=bundle.indexOf('\n');
+                if(sep>0){
+                    String storedId=bundle.substring(0,sep);
+                    byte[] key=CryptoBox.ub64(bundle.substring(sep+1));
+                    if(key.length==32){
+                        String actual=CryptoBox.keyId(key);
+                        if(!actual.equals(storedId)){
+                            // The key bytes are authoritative; repair the corrupted
+                            // id instead of bricking CryptoBox with a mismatch.
+                            writeNodeKeyBundle(actual,key);
+                            prefs.edit().putString("node_key_id",actual).commit();
+                            storedId=actual;
+                        }else if(!actual.equals(prefs.getString("node_key_id",""))){
+                            prefs.edit().putString("node_key_id",actual).commit();
+                        }
+                        return new NodeKeyRecord(key,storedId);
+                    }
+                }
+            }
+            byte[] legacy=secrets.getBytes(SECRET_NODE_KEY);
+            if(legacy!=null&&legacy.length==32){
+                String actual=CryptoBox.keyId(legacy);
+                writeNodeKeyBundle(actual,legacy);
+                prefs.edit().putString("node_key_id",actual).commit();
+                try{secrets.remove(SECRET_NODE_KEY);}catch(Exception ignored){}
+                return new NodeKeyRecord(legacy,actual);
+            }
+        }catch(Exception e){
+            return null;
+        }
+        return null;
+    }
+    /** Repair a stale keyId mirror or legacy mismatch from the actual stored key. */
+    public synchronized void repairNodeKeyId(String keyId)throws Exception{
+        byte[] key=nodeKey();
+        if(key==null||key.length!=32)return;
+        String actual=CryptoBox.keyId(key);
+        if(keyId!=null&&!keyId.isBlank()&&!keyId.equals(actual))
+            throw new IllegalArgumentException("Node key id mismatch");
+        writeNodeKeyBundle(actual,key);
+        if(!prefs.edit().putString("node_key_id",actual).commit())
+            throw new IllegalStateException("Unable to persist repaired node key id");
+    }
 
     public synchronized byte[] localQueueKey(){
         try{
@@ -200,37 +346,65 @@ public final class AgentConfig {
         }catch(Exception e){throw new IllegalStateException("Unable to load local queue key",e);}
     }
 
-    private void setBaseEnrollment(String server,String deviceId,String deviceName,String token)throws Exception{
-        // The next enrollment must not inherit the previous node\u0027s relay errors or receipts.
-        if(!clearEnrollmentTelemetry(prefs.edit()).commit())
-            throw new IllegalStateException("Unable to clear stale enrollment diagnostics");
-        prefs.edit().remove("remote_reset_notified").putString("server",server.replaceAll("/+$","")).putString("device_id",deviceId).putString("device_name",deviceName).putLong("token_issued_at",System.currentTimeMillis()/1000).putBoolean("token_rotation_pending",false).remove("last_history_sync").remove("history_cursor_date").remove("history_cursor_id").remove("history_initialized_v2").remove("history_backfill_date").remove("history_backfill_id").remove("next_sync_allowed_at").remove("reconcile_cursor_date").remove("reconcile_cursor_id").apply();
+    private void setBaseEnrollment(String server,String deviceId,String deviceName,String token,String nodeKeyId)throws Exception{
+        // The next enrollment must not inherit the previous node's relay errors or receipts.
         secrets.putString(SECRET_DEVICE_TOKEN,token);
-        if(!prefs.edit().putString("enrollment_generation",java.util.UUID.randomUUID().toString()).commit())
-            throw new IllegalStateException("Unable to persist enrollment generation");
+        long now=System.currentTimeMillis()/1000;
+        String generation=UUID.randomUUID().toString();
+        SharedPreferences.Editor edit=clearEnrollmentTelemetry(prefs.edit())
+            .remove("remote_reset_notified")
+            .putString("server",server.replaceAll("/+$",""))
+            .putString("device_id",deviceId)
+            .putString("device_name",deviceName)
+            .putLong("token_issued_at",now)
+            .putBoolean("token_rotation_pending",false)
+            .remove("pending_token_expires_at")
+            .remove("token_rotation_staged_at")
+            .remove("token_rotation_last_result")
+            .remove("token_rotation_last_result_at")
+            .remove("last_history_sync")
+            .remove("history_cursor_date").remove("history_cursor_id")
+            .remove("history_initialized_v2")
+            .remove("history_backfill_date").remove("history_backfill_id")
+            .remove("next_sync_allowed_at")
+            .remove("reconcile_cursor_date").remove("reconcile_cursor_id")
+            .putString("enrollment_generation",generation)
+            .remove("node_key_id");
+        if(nodeKeyId!=null)edit.putString("node_key_id",nodeKeyId);
+        if(!edit.commit())
+            throw new IllegalStateException("Unable to persist enrollment state");
+        try{secrets.remove(SECRET_PENDING_DEVICE_TOKEN);}catch(Exception ignored){}
         localQueueKey();
     }
 
     public void setLegacyEnrollment(String server,String deviceId,String deviceName,String token,byte[] vaultKey)throws Exception{
         if(vaultKey==null||vaultKey.length!=32)throw new IllegalArgumentException("Vault key must be 32 bytes");
-        setBaseEnrollment(server,deviceId,deviceName,token);
         secrets.putBytes(SECRET_VAULT_KEY,Arrays.copyOf(vaultKey,vaultKey.length));
-        secrets.remove(SECRET_NODE_KEY);prefs.edit().remove("node_key_id").apply();
+        secrets.remove(SECRET_NODE_KEY_BUNDLE);
+        secrets.remove(SECRET_NODE_KEY);
+        setBaseEnrollment(server,deviceId,deviceName,token,null);
     }
 
     public void setNodeEnrollment(String server,String deviceId,String deviceName,String token,String keyId,byte[] nodeKey)throws Exception{
         if(nodeKey==null||nodeKey.length!=32||keyId==null||keyId.isBlank())throw new IllegalArgumentException("Node key is invalid");
-        setBaseEnrollment(server,deviceId,deviceName,token);
-        secrets.putBytes(SECRET_NODE_KEY,Arrays.copyOf(nodeKey,nodeKey.length));
-        prefs.edit().putString("node_key_id",keyId).apply();
-        secrets.remove(SECRET_VAULT_KEY);
+        // Key bytes are authoritative; repair a stale keyId instead of storing
+        // an inconsistent pair that CryptoBox would reject later.
+        String actual=CryptoBox.keyId(nodeKey);
+        writeNodeKeyBundle(actual,nodeKey);
+        setBaseEnrollment(server,deviceId,deviceName,token,actual);
+        try{secrets.remove(SECRET_VAULT_KEY);}catch(Exception ignored){}
+        try{secrets.remove(SECRET_NODE_KEY);}catch(Exception ignored){}
     }
 
     public void rotateNodeKey(String keyId,byte[] nodeKey)throws Exception{
         if(nodeKey==null||nodeKey.length!=32||keyId==null||keyId.isBlank())throw new IllegalArgumentException("Node key is invalid");
-        secrets.putBytes(SECRET_NODE_KEY,Arrays.copyOf(nodeKey,nodeKey.length));
-        prefs.edit().putString("node_key_id",keyId).apply();
-        secrets.remove(SECRET_VAULT_KEY);
+        String actual=CryptoBox.keyId(nodeKey);
+        // Durable single record first; the preference mirror can be repaired on
+        // any later read from the authoritative key bytes.
+        writeNodeKeyBundle(actual,nodeKey);
+        prefs.edit().putString("node_key_id",actual).commit();
+        try{secrets.remove(SECRET_VAULT_KEY);}catch(Exception ignored){}
+        try{secrets.remove(SECRET_NODE_KEY);}catch(Exception ignored){}
     }
 
     /**
@@ -247,7 +421,7 @@ public final class AgentConfig {
         // Clear secrets BEFORE declaring this node unpaired in preferences. Failed
         // Keystore writes must never leave the UI showing a successful reset.
         for(String name:new String[]{SECRET_DEVICE_TOKEN,SECRET_PENDING_DEVICE_TOKEN,SECRET_VAULT_KEY,
-                SECRET_NODE_KEY,SECRET_LOCAL_QUEUE_KEY,"pending_pair_token","pending_pair_proof"})
+                SECRET_NODE_KEY,SECRET_NODE_KEY_BUNDLE,SECRET_LOCAL_QUEUE_KEY,"pending_pair_token","pending_pair_proof"})
             secrets.remove(name);
         if(!clearEnrollmentTelemetry(prefs.edit()).remove("server").remove("device_id").remove("device_name")
                 .remove("enrollment_generation")
@@ -257,6 +431,7 @@ public final class AgentConfig {
                 .remove("queue_failures").remove("last_queue_failure_at").remove("sms_provider_error")
                 .remove("pending_pair_id").remove("node_key_id").remove("token_issued_at")
                 .remove("token_rotation_pending").remove("pending_token_expires_at")
+                .remove("token_rotation_staged_at").remove("token_rotation_last_result").remove("token_rotation_last_result_at")
                 .remove("reset_pending").remove("reset_recovery_required").remove("remote_reset_pending")
                 .remove("next_sync_allowed_at").remove("sync_backoff_failures")
                 .putBoolean("always_on",false).commit())

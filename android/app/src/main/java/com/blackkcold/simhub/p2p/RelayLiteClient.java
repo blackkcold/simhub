@@ -120,8 +120,8 @@ public final class RelayLiteClient {
                     cache.complete(from,root,id,"response",result);
                     store.clearLiteOutbound(from,id);
                     String state=result.optString("state");
-                    if("submitted".equals(state)||"succeeded".equals(state)||"failed".equals(state)
-                        ||"delivered".equals(state)||"expired".equals(state))store.clearOutbound(from,id);
+                    if("submitted".equals(state)||"sent".equals(state)||"succeeded".equals(state)||"failed".equals(state)
+                        ||"rejected".equals(state)||"delivered".equals(state)||"expired".equals(state))store.clearOutbound(from,id);
                     return null;
                 }
                 boolean protect=!java.util.Arrays.asList("device.state","sms.page","events.page","command.status").contains(action);
@@ -166,7 +166,10 @@ public final class RelayLiteClient {
                 try{
                     long now=System.currentTimeMillis()/1000;RelayLiteCache cache=RelayLiteCache.get(c);
                     RelayLiteCache.Entry saved=cache.get(peerId,root,requestId,"response",now);
-                    if(saved!=null)return saved.value!=null?saved.value:unavailable();
+                    if(saved!=null){
+                        if(saved.value==null)return unavailable();
+                        return mergedReceipt(store,peerId,requestId,saved.value);
+                    }
                     JSONObject legacy=cache.legacy(peerId,requestId,"response",now);
                     if(legacy==null)return null;
                     cache.claim(peerId,root,requestId,"response","",now+PeerOfflineProtocol.MAX_TTL_SECONDS,true,now);
@@ -175,6 +178,22 @@ public final class RelayLiteClient {
                 }finally{Arrays.fill(root,(byte)0);}
             }
         }catch(Exception failure){try{return unavailable();}catch(Exception ignored){return null;}}
+    }
+
+    /** Local SMS status callbacks can be newer than a cached asynchronous response. */
+    private static JSONObject mergedReceipt(PeerStore store,String peerId,String requestId,JSONObject value)throws Exception{
+        JSONObject merged=store.reconcileReceipt(peerId,requestId);
+        if(merged==null)return value;
+        String current=value.optString("state"),next=merged.optString("state");
+        if(!com.blackkcold.simhub.OperationContract.isCanonical(next))return value;
+        boolean advance;
+        if(com.blackkcold.simhub.OperationContract.isCanonical(current)){
+            advance="accepted".equals(com.blackkcold.simhub.OperationContract.transitionDisposition(current,next));
+        }else advance=true;
+        if(!advance)return value;
+        JSONObject out=new JSONObject(value.toString());out.put("state",next).put("receiptState",next);
+        if(merged.has("reason"))out.put("reason",merged.optString("reason"));
+        return out;
     }
     private static JSONObject unavailable()throws Exception{
         return new JSONObject().put("state","indeterminate").put("reason","relay_lite_result_unavailable");

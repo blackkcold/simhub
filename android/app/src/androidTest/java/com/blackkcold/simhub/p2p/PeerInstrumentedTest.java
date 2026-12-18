@@ -238,7 +238,11 @@ public final class PeerInstrumentedTest {
             String observed=independent.get(4,TimeUnit.SECONDS);
             assertEquals(store.myId(),observed);
             assertFalse("revoke reported completion before publication ended",revoking.isDone());
+            JSONObject drain=store.publicationDrain(controllerId);
+            assertTrue("pending publication drain must be persisted",drain.getBoolean("pending"));
+            assertEquals("revoke",drain.getString("reason"));
             finish.countDown();sending.get(5,TimeUnit.SECONDS);revoking.get(5,TimeUnit.SECONDS);
+            assertFalse(store.publicationDrain(controllerId).getBoolean("pending"));
             try{store.beginPublication(controllerId,response.generation);fail("publication after completed revoke");}
             catch(SecurityException expected){}
         }finally{finish.countDown();workers.shutdownNow();}
@@ -419,5 +423,71 @@ public final class PeerInstrumentedTest {
             do{JSONObject request=new JSONObject().put("action","sms.page").put("limit",100);if(cursor!=null)request.put("cursor",cursor);JSONObject result=rpc(request);assertEquals("succeeded",result.getString("state"));JSONArray messages=result.getJSONArray("messages");for(int i=0;i<messages.length();i++){JSONObject message=messages.getJSONObject(i);assertTrue("duplicate history row",seen.add(message.getString("id")));assertEquals("reply address must survive P2P history", "+15550001111",message.getString("address"));}pages++;cursor=result.optBoolean("hasMore")?result.getJSONObject("cursor"):null;}while(cursor!=null&&pages<20);
             assertEquals(1205,seen.size());assertEquals(13,pages);
         }finally{for(Uri uri:inserted)c.getContentResolver().delete(uri,null,null);}
+    }
+
+    @Test public void testSmsStatusCallbackEvidenceReconcilesPeerReceiptAndCachedResult()throws Exception{
+        Context c=InstrumentationRegistry.getInstrumentation().getTargetContext();
+        com.blackkcold.simhub.LocalStore local=com.blackkcold.simhub.LocalStore.get(c);
+        com.blackkcold.simhub.SecretStore secrets=new com.blackkcold.simhub.SecretStore(c);
+        String requestId=UUID.randomUUID().toString();
+        String localId=PeerStore.derivedLocalCommandId(controllerId,requestId);
+        long now=System.currentTimeMillis()/1000;
+        try{
+            assertNull(store.claim(controllerId,requestId,"status-digest"));
+            store.linkLocalCommand(controllerId,requestId,localId);
+            assertTrue(local.claimCommand(localId,"sms.send"));
+            local.finishCommand(localId,"submitted");
+            store.finish(controllerId,requestId,new JSONObject().put("state","submitted").put("commandId",requestId));
+            local.finishCommand(localId,"sent");
+            JSONObject sent=store.receipt(controllerId,requestId,null);
+            assertEquals("sent",sent.getString("state"));
+            assertEquals("sent",sent.getString("receiptState"));
+            assertEquals(requestId,sent.getString("commandId"));
+            RelayLiteCache cache=RelayLiteCache.get(c);
+            assertNull(cache.claim(controllerId,root,requestId,"response","cached-digest",now+600,true,now));
+            cache.complete(controllerId,root,requestId,"response",
+                new JSONObject().put("state","submitted").put("commandId",requestId));
+            assertEquals("sent",RelayLiteClient.cachedResult(c,controllerId,requestId).getString("state"));
+            local.finishCommand(localId,"delivered");
+            JSONObject merged=store.reconcileReceipt(controllerId,requestId);
+            assertEquals("delivered",merged.getString("state"));
+            assertEquals("delivered",store.receipt(controllerId,requestId,"status-digest").getString("state"));
+            assertEquals("delivered",RelayLiteClient.cachedResult(c,controllerId,requestId).getString("state"));
+            try{store.claim(controllerId,requestId,"different-digest");fail("receipt payload rebound");}
+            catch(SecurityException expected){}
+        }finally{
+            local.removePendingSms(localId);
+        }
+    }
+    @Test public void testRevokeSweepsInboxLastCommandPendingIdsAndRelayLiteCache()throws Exception{
+        Context c=InstrumentationRegistry.getInstrumentation().getTargetContext();
+        com.blackkcold.simhub.SecretStore secrets=new com.blackkcold.simhub.SecretStore(c);
+        String pendingName=PeerStore.pendingKey(controllerId,"sms.page","latest");
+        secrets.putString("p2p.inbox."+controllerId,new JSONObject().put("type","snapshot").put("v",1).toString());
+        secrets.putString(PeerStore.lastCommandKey(controllerId),"last-command-id");
+        store.rememberPendingId(controllerId,pendingName,"pending-value");
+        RelayLiteCache cache=RelayLiteCache.get(c);
+        long now=System.currentTimeMillis()/1000;
+        String id=UUID.randomUUID().toString();
+        assertNull(cache.claim(controllerId,root,id,"sent","request-digest",now+600,true,now));
+        cache.complete(controllerId,root,id,"sent",new JSONObject().put("state","submitted"));
+        store.revoke(controllerId);
+        assertNull(secrets.getString("p2p.inbox."+controllerId));
+        assertNull(secrets.getString(PeerStore.lastCommandKey(controllerId)));
+        assertNull(secrets.getString(pendingName));
+        assertNull(store.pendingIdValue(controllerId,pendingName));
+        assertNull(cache.get(controllerId,root,id,"sent",now));
+        assertFalse(store.publicationDrain(controllerId).getBoolean("pending"));
+    }
+    @Test public void testRePairSaveClearsOldInboxCacheBeforeNewProfile()throws Exception{
+        Context c=InstrumentationRegistry.getInstrumentation().getTargetContext();
+        com.blackkcold.simhub.SecretStore secrets=new com.blackkcold.simhub.SecretStore(c);
+        JSONObject original=store.peer(controllerId);
+        store.revoke(controllerId);
+        secrets.putString("p2p.inbox."+controllerId,new JSONObject().put("type","snapshot").put("v",1).toString());
+        store.save(original,root);
+        assertNull("old inbox cache survived re-pair",secrets.getString("p2p.inbox."+controllerId));
+        assertEquals("ACTIVE",store.peer(controllerId).getString("pairState"));
+        assertTrue(Arrays.equals(root,store.key(controllerId)));
     }
 }

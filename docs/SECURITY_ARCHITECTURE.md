@@ -93,22 +93,40 @@ A retry matching either retained command ID or device-scoped idempotency key ret
 
 Tombstones expire after the later of the original command expiry or deletion time, plus `SIMHUB_COMMAND_RETENTION_DAYS` (30 days by default, at least one day). Repeated deletion or late ACKs do not extend that deadline. Maintenance removes expired tombstones; by then the original envelope has expired and fails normal command validation. Full device deletion removes these command tombstones together with the device's other business metadata. Recovery from an older backup can restore older data and identity history; a backup must not be used to undo an intentional purge or to retry an uncertain SMS.
 
-## Dual-role Android and staged login (v0.14)
+## Native Android controller and staged login (v0.14+)
 
-The Android Controller uses a dedicated WebView with JavaScript limited to a selected HTTPS management Origin. No JavaScript bridge exposes Node credentials, SMS Provider access, or Keystore operations. The Node service operates independently of Controller login. Different Controller Profiles isolate browser storage by HTTPS Origin. Origin-based storage isolation is not a substitute for per-pool access controls.
+The Android Controller is implemented as native Jetpack Compose surfaces with a
+Keystore-backed controller identity; it does not use a WebView or JavaScript
+bridge to expose Node credentials, SMS Provider access, or Keystore operations.
+The Node service operates independently of Controller login. Controller
+Profiles isolate controller grants and encrypted local journals by trusted HTTPS
+Origin; origin-based isolation is not a substitute for per-pool access controls.
 
 The primary administrator password is Argon2id PHC encoded (server environment or an authenticated, step-up protected SQLite override). A legacy high-entropy Admin Token remains available for emergency recovery. Password-first login issues a single-use, 120-second, IP-bound challenge; with TOTP enabled, only a successful second factor can issue a session cookie. Editing the admin password revokes every active administrator session.
 
-Opt-in trusted Vault snapshots are protected with an origin-bound, non-extractable WebCrypto key. They expire according to user settings and the session idle cap; manual lock/logout purges them. This is a usability feature and is not hardware-backed. It cannot defeat XSS or compromise of an authenticated WebView. The Relay never receives plaintext Master Vault Keys.
+Opt-in trusted Vault snapshots are protected with an origin-bound, non-extractable WebCrypto key. They expire according to user settings and the session idle cap; manual lock/logout purges them. This is a usability feature and is not hardware-backed. It cannot defeat XSS or compromise of an authenticated controller host. The Relay never receives plaintext Master Vault Keys.
 
 ## Android unified shell and management QR (v0.14.1)
 
 Controller configuration QR codes encode ONLY the public HTTPS management origin, e.g. `simhub://controller?url=https%3A%2F%2Fadmin.example.com`. This is NOT a SIM/Modem enrollment token and MUST NOT convey a bearer credential, cookie, OTP or Vault secret. The Android app strictly validates origin-only HTTPS URLs and requests explicit user confirmation before adding them. Subsequent administrator login and local Vault recovery/authorization are separate.
 
-The Android Compose shell retains one controller WebView across switches to the native node workspace. Trusted HTTPS origin restrictions, certificate validation and blocked third-party subresources are enforced in that WebView. The local SIM node and its Keystore secrets are never exposed through JavaScript bridges. Profiles share an app WebView runtime but browser storage follows normal origin isolation; profile removal intentionally removes only a shortcut, NOT session cookies or the Vault cache. Use logout/forget-credentials for those.
+The Android Compose shell retains one controller workspace across switches to the native node workspace. Trusted HTTPS origin restrictions, certificate validation and the sealed controller grant are enforced by the native controller client. The local SIM node and its Keystore secrets are never exposed through JavaScript bridges. Profiles isolate grants and local journals by origin; profile removal intentionally removes only a shortcut, NOT server sessions or the Vault cache. Use logout/forget-credentials for those.
 
-## Native Android controller inbox and passkeys (v0.15.0)
+## Native Android controller inbox and passkeys (v0.15+)
 
-The native SMS view is populated from WebCrypto-decrypted messages by AndroidX WebKit's origin-scoped WebMessageListener. The handler requires the active HTTPS origin, top-level frame, bounded payload and strictly typed metadata. The channel exposes no JavaScript native send methods, Node Key access, SIM APIs or filesystem. Decrypted native snapshots are only held in process memory and are dropped on Vault lock, controller removal and WebView disposal. SMS sending remains routed through existing PWA confirmation and step-up code.
+The native SMS workspace is populated from locally WebCrypto-decrypted messages inside the controller's native Compose surfaces; no WebView bridge exposes plaintext or native send methods. Native Node Key access, SIM APIs and filesystem remain unavailable to remote content. Decrypted native snapshots are only held in process memory and are dropped on Vault lock, controller removal and workspace disposal. SMS sending remains routed through existing confirmation and step-up flows.
 
-Android Credential Manager WebAuthn is feature-gated with WebSettingsCompat and requires the admin HTTPS origin to host verified Digital Asset Links. The official APK's public signing certificate fingerprint, pinned by the signed release workflow, is used by default. Custom signing requires an explicit override. Site association is not a replacement for passkey challenge signature verification or Vault decryption. Devices without compatible WebView and credential providers still use password/TOTP.
+Android Credential Manager WebAuthn is feature-gated with WebSettingsCompat where a browser WebAuthn ceremony is used and requires the admin HTTPS origin to host verified Digital Asset Links. The official APK's public signing certificate fingerprint, pinned by the signed release workflow, is used by default. Custom signing requires an explicit override. Site association is not a replacement for passkey challenge signature verification or Vault decryption. Devices without compatible browser/WebAuthn providers still use password/TOTP.
+
+
+## Operation journal retention
+
+Non-command Relay operations retain only allowlisted metadata evidence
+(`operations` table) for a bounded retention window. `device.delete` receipts
+survive device deletion without SMS content, phone numbers, ciphertext, keys,
+tokens or credentials so a lost HTTP response remains recoverable. This is a
+deliberate metadata-only exception to full device deletion; maintenance expires
+it according to `retainUntil`. Android controllers are native Compose surfaces
+in the single `HubUi` shell (no WebView); the native operation journal shares
+the same evidence contract while local drafts/credentials remain in the
+controller-bound encrypted local journal.

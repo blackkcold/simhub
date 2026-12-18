@@ -95,6 +95,7 @@ Web「设置 → 系统版本」支持通过独立 **Rootless Docker** 更新器
 | **短信可靠性** | 本机加密队列、最近/更早记录补扫、手动即时连接、前台 HTTPS 长轮询、后台重试与持久化命令 ACK |
 | **解绑与恢复** | 服务端权限撤销、设备侧解绑确认、离线续接、异常恢复与明确提示；不删除系统原始短信 |
 | **更新及诊断** | Android 正式签名自更新、授权远程 OTA、Rootless Docker 中继更新、脱敏诊断 ZIP、Shizuku 本机命令窗口及 CDM 测试 |
+| **统一操作恢复（Dev）** | Relay/Web/Android 共享操作契约、精确编号重放与幂等冲突、仅存元数据的清理围栏、未知结果显式关闭及本地隔离验收 CLI；详见[本地实验环境](docs/LOCAL_LAB.md) |
 
 矢量图标源文件位于 [design/icons](design/icons)，并与 Android VectorDrawable 保持一致。
 
@@ -156,7 +157,7 @@ Relay 无法读取短信和 Vault 明文；Passkey 用于认证，不代替 Vaul
 
 ## 文档
 
-[一键部署](docs/QUICKSTART.zh-CN.md) · [完整安装](docs/INSTALLATION.md) · [Android 设置](docs/ANDROID_SETUP.md) · [安全设计](docs/SECURITY_ARCHITECTURE.md) · [共享短信](docs/SHARED_SMS.md) · [架构与协议](docs/ARCHITECTURE.md) · [开源协议](LICENSE)
+[一键部署](docs/QUICKSTART.zh-CN.md) · [完整安装](docs/INSTALLATION.md) · [Android 设置](docs/ANDROID_SETUP.md) · [安全设计](docs/SECURITY_ARCHITECTURE.md) · [共享短信](docs/SHARED_SMS.md) · [架构与协议](docs/ARCHITECTURE.md) · [本地实验环境](docs/LOCAL_LAB.md) · [开源协议](LICENSE)
 
 ## 独立 P2P 测试分支
 

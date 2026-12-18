@@ -9,10 +9,51 @@ import java.util.Arrays;
 
 public final class EnrollmentManager {
     public static final String ACTION_ENROLLMENT_CHANGED="com.blackkcold.simhub.ENROLLMENT_CHANGED";
+    private interface ResetStep {
+        String name();
+        void run(Context c,String resetId)throws Exception;
+    }
+    private static final ResetStep[] RESET_STEPS={
+        new ResetStep(){
+            public String name(){return "stop_relay";}
+            public void run(Context c,String id){RelayForegroundService.stop(c);}
+        },
+        new ResetStep(){
+            public String name(){return "clear_pool";}
+            public void run(Context c,String id){SharedPoolClient.clearLocalForReset(c);}
+        },
+        new ResetStep(){
+            public String name(){return "clear_location";}
+            public void run(Context c,String id){NodeLocationManager.clearForEnrollment(c);}
+        },
+        new ResetStep(){
+            public String name(){return "clear_sim_tags";}
+            public void run(Context c,String id){SimTagStore.clearAll(c);}
+        },
+        new ResetStep(){
+            public String name(){return "record_tombstones";}
+            public void run(Context c,String id)throws Exception{
+                JSONObject summary=LocalStore.get(c).recordResetTombstones(id,200);
+                EnrollmentResetJournal.recordTombstones(c,id,summary);
+            }
+        },
+        new ResetStep(){
+            public String name(){return "clear_local_store";}
+            public void run(Context c,String id){LocalStore.get(c).resetForReenrollment();}
+        },
+        new ResetStep(){
+            public String name(){return "clear_credentials";}
+            public void run(Context c,String id){new AgentConfig(c).clearEnrollment();}
+        }
+    };
+    static int resetStepCount(){return RESET_STEPS.length;}
+    static String resetStepName(int index){return index>=0&&index<RESET_STEPS.length?RESET_STEPS[index].name():"";}
     static void notifyStateChanged(Context c){
         c.sendBroadcast(new Intent(ACTION_ENROLLMENT_CHANGED).setPackage(c.getPackageName()));
     }
     public static void enroll(Context c,String link)throws Exception{
+        if(EnrollmentResetJournal.isActive(c)&&!resumePendingReset(c))
+            throw new IllegalStateException("Enrollment reset is still pending");
         AgentConfig existing=new AgentConfig(c);if(existing.isEnrolled()||existing.resetPending())throw new IllegalStateException("This node is already enrolled. Reset enrollment before pairing it to another vault or relay.");
         AppLogger.i(c,"Enrollment","Validating enrollment package");
         Uri u=Uri.parse(link);if(!"simhub".equalsIgnoreCase(u.getScheme())||!"enroll".equalsIgnoreCase(u.getHost()))throw new IllegalArgumentException("Invalid enrollment link");
@@ -47,26 +88,81 @@ public final class EnrollmentManager {
     /** Explicit user-confirmed escape hatch when Relay cannot be reached or credentials are lost. */
     public static void forceLocalReset(Context c){
         AgentConfig cfg=new AgentConfig(c);
-        if(!cfg.resetPending() && !cfg.resetRecoveryRequired())
+        if(!cfg.resetPending() && !cfg.resetRecoveryRequired() && !EnrollmentResetJournal.isActive(c))
             throw new IllegalStateException("Force local reset is only available for a pending reset");
         reset(c);
         AppLogger.w(c,"Enrollment","User confirmed local-only reset; server may retain old node");
     }
     public static void retryReset(Context c){
         AgentConfig cfg=new AgentConfig(c);
+        if(EnrollmentResetJournal.isActive(c)){
+            SyncJobService.scheduleNow(c);
+            return;
+        }
         if(!cfg.resetPending())return;
         cfg.retryPendingReset();
         SyncJobService.scheduleNow(c);
     }
     public static void reset(Context c){
-        RelayForegroundService.stop(c);
-        SharedPoolClient.clearLocalForReset(c);
-        NodeLocationManager.clearForEnrollment(c);
-        SimTagStore.clearAll(c);
-        LocalStore.get(c).resetForReenrollment();
-        new AgentConfig(c).clearEnrollment();
-        AppLogger.i(c,"Enrollment","Node enrollment and pool secrets cleared");
-        notifyStateChanged(c);
+        String id=EnrollmentResetJournal.beginIfNeeded(c,"local_reset");
+        boolean done=runResetStepsUpTo(c,id,RESET_STEPS.length,true);
+        if(done){
+            AppLogger.i(c,"Enrollment","Node enrollment and pool secrets cleared");
+            notifyStateChanged(c);
+        }
+    }
+    /** Resume an interrupted reset from the first incomplete idempotent step. */
+    public static boolean resumePendingReset(Context c){
+        if(!EnrollmentResetJournal.isActive(c))return true;
+        String id=EnrollmentResetJournal.operationId(c);
+        try{
+            if(id==null||id.isBlank())id=EnrollmentResetJournal.beginIfNeeded(c,"resume");
+            boolean done=runResetStepsUpTo(c,id,RESET_STEPS.length,false);
+            if(done){
+                AppLogger.i(c,"Enrollment","Resumed enrollment reset completed");
+                notifyStateChanged(c);
+                return true;
+            }
+        }catch(Exception error){
+            AppLogger.e(c,"Enrollment","Enrollment reset resume deferred",error);
+        }
+        SyncJobService.scheduleAfter(c,15000L);
+        return false;
+    }
+    /**
+     * Each completed step is durably recorded before the next begins. A failed
+     * or crashed step remains unmarked and is retried on resume.
+     */
+    static boolean runResetStepsUpTo(Context c,String id,int maxSteps,boolean throwOnFailure){
+        return runResetStepsUpTo(c,id,maxSteps,throwOnFailure,true);
+    }
+    static boolean runResetStepsUpTo(Context c,String id,int maxSteps,boolean throwOnFailure,boolean completeWhenDone){
+        int mask=EnrollmentResetJournal.completedSteps(c);
+        int limit=Math.max(0,Math.min(RESET_STEPS.length,maxSteps));
+        for(int i=0;i<limit;i++){
+            if((mask&(1<<i))!=0)continue;
+            try{
+                RESET_STEPS[i].run(c,id);
+                EnrollmentResetJournal.markStepCompleted(c,id,i);
+                mask|=1<<i;
+            }catch(Exception error){
+                try{EnrollmentResetJournal.markStepFailed(c,id,i,error.getClass().getSimpleName());}catch(Exception ignored){}
+                AppLogger.e(c,"Enrollment","Enrollment reset step failed step="+RESET_STEPS[i].name(),error);
+                if(throwOnFailure)throw new IllegalStateException("Enrollment reset failed at "+RESET_STEPS[i].name(),error);
+                return false;
+            }
+        }
+        if(limit>=RESET_STEPS.length&&completeWhenDone){
+            try{
+                EnrollmentResetJournal.complete(c,id);
+                return true;
+            }catch(Exception error){
+                AppLogger.e(c,"Enrollment","Unable to persist reset completion",error);
+                if(throwOnFailure)throw new IllegalStateException("Unable to persist reset completion",error);
+                return false;
+            }
+        }
+        return false;
     }
     private EnrollmentManager(){}
 }

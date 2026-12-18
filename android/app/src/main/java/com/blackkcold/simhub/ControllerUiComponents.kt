@@ -111,7 +111,8 @@ internal fun ControllerDeviceCard(device:JSONObject,onClick:()->Unit){
 internal fun ControllerDeviceDetails(device:JSONObject,busy:Boolean,lastStatus:String,
     error:String,onClose:()->Unit,onAction:(String)->Unit,onManage:(String)->Unit,onAdvanced:()->Unit,
     locationSample:ControllerLocationSample?,locationStatus:String,locationLoading:Boolean,
-    onLocationLoad:()->Unit,onLocationOpen:()->Unit,onSimEdit:(JSONObject)->Unit){
+    onLocationLoad:()->Unit,onLocationOpen:()->Unit,onSimEdit:(JSONObject)->Unit,
+    operationStatus:String=""){
     val state=device.optJSONObject("state")?:JSONObject()
     val channels=ControllerNodePolicy.channels(device)
     val isAndroid=device.optString("nodeType")!="modem"
@@ -190,6 +191,12 @@ internal fun ControllerDeviceDetails(device:JSONObject,busy:Boolean,lastStatus:S
                     HubSectionTitle(hubLabel("远程操作","Remote actions"))
                     if(lastStatus.isNotBlank())Text(lastStatus,color=MaterialTheme.colorScheme.primary,
                         style=MaterialTheme.typography.bodySmall)
+                    if(operationStatus.isNotBlank()){
+                        Text(hubLabel("本机操作证据","Local operation evidence"),
+                            style=MaterialTheme.typography.labelMedium)
+                        Text(operationStatus,color=MaterialTheme.colorScheme.primary,
+                            style=MaterialTheme.typography.bodySmall)
+                    }
                     if(error.isNotBlank())Text(error,color=MaterialTheme.colorScheme.error,
                         style=MaterialTheme.typography.bodySmall)
                     Button(enabled=!busy,onClick={onAction("sync-recent")},modifier=Modifier.fillMaxWidth()){
@@ -245,6 +252,9 @@ internal fun ControllerDeviceDetails(device:JSONObject,busy:Boolean,lastStatus:S
                         color=MaterialTheme.colorScheme.onSurfaceVariant)
                     OutlinedButton(onClick={onManage("purge")},modifier=Modifier.fillMaxWidth()){
                         Text(hubLabel("清理该设备中继短信","Purge device SMS from relay"))
+                    }
+                    OutlinedButton(onClick={onManage("reset-request")},modifier=Modifier.fillMaxWidth()){
+                        Text(hubLabel("请求重置设备…","Request device reset…"))
                     }
                     OutlinedButton(onClick={onManage("revoke")},modifier=Modifier.fillMaxWidth()){
                         Text(hubLabel("撤销设备授权","Revoke node authorization"))

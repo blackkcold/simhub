@@ -84,4 +84,102 @@ class ControllerSendCoordinatorTest {
         try{coordinator.prepare(listOf(node()),draft());fail("A frozen send was duplicated")}catch(_:IllegalArgumentException){}
         coordinator.startDraft();assertEquals("",coordinator.activeId());assertNotNull(coordinator.find(id))
     }
+
+    @Test fun localPhasesAndCanonicalServerStatesStaySeparateInV1Journal(){
+        val storage=MemoryStore();val relay=Relay().apply{found=null}
+        val coordinator=ControllerSendCoordinator(storage,relay){1000L}
+        val prepared=coordinator.prepare(listOf(node()),draft())
+        val document=JSONObject(storage.saved)
+        assertEquals(1,document.getInt("v"))
+        val saved=document.getJSONArray("intents").getJSONObject(0)
+        assertEquals("prepared",saved.getString("localPhase"))
+        assertEquals("prepared",saved.getString("localState"))
+        assertFalse(saved.has("canonicalState"))
+        assertFalse(OperationContract.isCanonical(saved.getString("state")))
+        assertTrue(OperationContract.isLocalOnlyState(saved.getString("state")))
+        val observed=coordinator.submit(prepared.getString("id"))
+        assertEquals("observed",observed.getString("localPhase"))
+        assertEquals("awaiting_receipt",observed.getString("localState"))
+        assertEquals("queued",observed.getString("canonicalState"))
+        assertEquals("queued",observed.getString("state"))
+        assertEquals("queued",ControllerSendFacts.state(observed))
+        assertTrue(OperationContract.isCanonical(observed.getString("canonicalState")))
+    }
+
+    @Test fun legacyJournalFieldsAreReadAndNormalizedWithoutRenamingFormat(){
+        val storage=MemoryStore()
+        storage.saved=JSONObject().put("v",1).put("intents",JSONArray()
+            .put(JSONObject().put("id","old-sent").put("deviceId","a").put("deviceName","Node a")
+                .put("draft",draft().json()).put("createdAt",1).put("expiresAt",999)
+                .put("phase","observed").put("state","sent").put("observed",true).put("updatedAt",2))
+            .put(JSONObject().put("id","old-uncertain").put("deviceId","a").put("deviceName","Node a")
+                .put("draft",draft().json()).put("createdAt",1).put("expiresAt",2)
+                .put("phase","uncertain").put("state","awaiting_receipt").put("error","submission_response_unknown")
+                .put("observed",false).put("updatedAt",2))).toString()
+        val coordinator=ControllerSendCoordinator(storage,Relay()){10L}
+        val sent=coordinator.find("old-sent")!!
+        assertEquals("observed",sent.getString("localPhase"))
+        assertEquals("sent",sent.getString("canonicalState"))
+        assertTrue(coordinator.canArchive(sent));assertTrue(coordinator.archive("old-sent"))
+        val uncertain=coordinator.find("old-uncertain")!!
+        assertEquals("uncertain",uncertain.getString("localPhase"))
+        assertEquals("acceptance_unknown",uncertain.getString("localState"))
+        assertEquals("submission_response_unknown",uncertain.getString("localError"))
+        assertFalse(uncertain.has("canonicalState"))
+    }
+
+    @Test fun observedSentIsArchivableAndEvictableAndUncertainExpiredHasExplicitClose(){
+        val storage=MemoryStore();val relay=Relay();var now=1000L
+        val coordinator=ControllerSendCoordinator(storage,relay){now}
+        val id=coordinator.prepare(listOf(node()),draft()).getString("id")
+        coordinator.submit(id)
+        val queued=coordinator.find(id)!!
+        assertFalse(coordinator.canArchive(queued))
+        try{coordinator.archive(id);fail("Pending observed intent archived")}catch(_:IllegalArgumentException){}
+        coordinator.observe(listOf(JSONObject().put("commandId",id).put("deviceId","a").put("type","sms.send").put("state","sent")))
+        assertTrue(coordinator.canArchive(id));assertTrue(coordinator.archive(id))
+        assertNull(coordinator.find(id));assertEquals("",coordinator.activeId());assertEquals(1,relay.posts.size)
+
+        // Explicit expired/uncertain close path never performs another POST.
+        coordinator.startDraft()
+        val expired=coordinator.prepare(listOf(node()),draft());val expiredId=expired.getString("id")
+        relay.loseResponse=true;coordinator.submit(expiredId)
+        now=expired.getLong("expiresAt")
+        val expiredResult=coordinator.refresh(expiredId)
+        assertEquals("expired_unconfirmed",expiredResult.getString("localState"))
+        assertNull(expiredResult.optString("canonicalState").ifBlank{null})
+        assertEquals(2,relay.posts.size)
+        assertTrue(coordinator.archive(expiredId))
+        assertNull(coordinator.find(expiredId));assertEquals(2,relay.posts.size)
+
+        // Journal bound can evict an observed sent record (already safe), not active work.
+        val oldIntents=JSONArray()
+        for(i in 0 until 100)oldIntents.put(JSONObject().put("id","sent-$i").put("deviceId","a")
+            .put("deviceName","Node a").put("draft",draft().json()).put("createdAt",1).put("expiresAt",999999)
+            .put("localPhase","observed").put("localState","awaiting_receipt").put("canonicalState","sent")
+            .put("phase","observed").put("state","sent").put("observed",true).put("updatedAt",2))
+        val bounded=MemoryStore()
+        bounded.saved=JSONObject().put("v",1).put("intents",oldIntents).toString()
+        val boundedCoordinator=ControllerSendCoordinator(bounded,Relay()){1000L}
+        val fresh=boundedCoordinator.prepare(listOf(node()),draft())
+        assertNotNull(boundedCoordinator.find(fresh.getString("id")))
+        assertNull(boundedCoordinator.find("sent-0"))
+        assertEquals(100,JSONObject(bounded.saved).getJSONArray("intents").length())
+    }
+
+    @Test fun observeCanonicalizesLocalOnlyNodeClaimAndNeverMarksUnrelatedCommand(){
+        val storage=MemoryStore();val relay=Relay()
+        val coordinator=ControllerSendCoordinator(storage,relay){1000L}
+        val id=coordinator.prepare(listOf(node()),draft()).getString("id")
+        coordinator.submit(id)
+        coordinator.observe(listOf(JSONObject().put("commandId",id).put("deviceId","a").put("type","sms.send").put("state","claimed")))
+        assertEquals("outcome_unknown",coordinator.find(id)!!.getString("canonicalState"))
+        assertEquals("outcome_unknown",coordinator.find(id)!!.getString("state"))
+        assertFalse(coordinator.canArchive(id))
+        try{coordinator.archive(id);fail("Unknown send archived without explicit confirmation")}catch(_:IllegalArgumentException){}
+        assertTrue(coordinator.canArchive(id,acknowledgeUnresolved=true))
+        assertTrue(coordinator.archive(id,acknowledgeUnresolved=true))
+        assertNull(coordinator.find(id))
+        assertEquals(1,relay.posts.size)
+    }
 }

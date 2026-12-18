@@ -16,34 +16,34 @@ public final class PeerRpc {
     private final Context c;
     public PeerRpc(PeerStore store){this.store=store;this.c=store.context();}
     public JSONObject dispatch(String peerId,String id,JSONObject request)throws Exception{
+        String action=request.getString("action");
+        if("sms.send".equals(action)){
+            // PeerStore monitor must not be held while SmsSender/LocalStore take
+            // NodeSideEffectLock: SMS callbacks hold NodeSideEffectLock and then
+            // stage P2P events through PeerEvents -> PeerStore, the reverse order.
+            synchronized(store){authorize(peerId,request,action);}
+            return send(peerId,id,request);
+        }
         synchronized(store){
-            JSONObject peer=store.peer(peerId);
-            boolean pendingV2=peer.optInt("protocolVersion",1)>=2
-                &&"PENDING".equals(peer.optString("pairState"));
-            if((!"ACTIVE".equals(peer.optString("pairState"))&&!pendingV2)
-                ||(peer.optInt("protocolVersion",1)<2&&!"NODE".equals(peer.optString("localRole"))))
-                throw new SecurityException("peer_not_authorized");
-            String action=request.getString("action");
-            boolean relayAction=action.startsWith("relay.");
-            // Relay authorization is orthogonal to SMS/management grants.
-            if(relayAction&&(!peer.optBoolean("relayLiteAllowRemote",false)
-                ||!RelayLiteMailbox.get(c).enabled()))
-                throw new SecurityException("relay_lite_not_authorized");
-            if(!relayAction&&!"peer.revoke".equals(action)&&!PeerGrantPolicy.allows(peer,action,true))
-                throw new SecurityException("peer_permission_denied");
-            // Only an authenticated transport should invoke dispatch; in a v2
-            // pending relationship that proves the responder accepted the QR.
-            if(pendingV2){peer.put("pairState","ACTIVE");store.update(peer);}
-            String granted=peer.optInt("protocolVersion",1)>=2
-                ?peer.optString("grantsToRemote",""):peer.optString("permissions","");
-            Set<String> grants=new HashSet<>(Arrays.asList(granted.split(",")));
+            Set<String> grants=authorize(peerId,request,action);
             return switch(action){
-                case "device.state" -> {require(grants,"state");yield state(peer);}
-                case "sms.page" -> {require(grants,"read");require(grants,"history");yield page(peer,request);}
+                case "device.state" -> {require(grants,"state");yield state(peer(peerId));}
+                case "sms.page" -> {require(grants,"read");require(grants,"history");yield page(peer(peerId),request);}
                 case "events.page" -> {require(grants,"read");yield store.events(peerId,request.optLong("after",0),request.optInt("limit",100),request.optInt("maxBytes",300000));}
                 case "events.ack" -> {require(grants,"read");store.ackEvents(peerId,request.getJSONArray("sequences"));yield new JSONObject().put("state","acknowledged");}
-                case "sms.send" -> {require(grants,"send");yield send(peerId,id,request);}
-                case "command.status" -> {require(grants,"send");String command=request.getString("commandId");String localId="p2p-"+PeerCrypto.digest(PeerCrypto.utf8(peerId+"|"+command));String status=LocalStore.get(c).commandState(localId);JSONObject receipt=store.receipt(peerId,command,null);yield new JSONObject().put("commandId",command).put("state",status!=null?status:receipt!=null?receipt.optString("state","unknown"):"unknown");}
+                case "command.status" -> {
+                    require(grants,"send");
+                    String command=request.getString("commandId");
+                    String localId="p2p-"+PeerCrypto.digest(PeerCrypto.utf8(peerId+"|"+command));
+                    String localState=LocalStore.get(c).commandState(localId);
+                    JSONObject receipt=store.reconcileReceipt(peerId,command);
+                    if(receipt==null)receipt=store.receipt(peerId,command,null);
+                    String status=localState!=null?localState:receipt!=null?receipt.optString("state","unknown"):"unknown";
+                    JSONObject out=new JSONObject().put("commandId",command).put("state",status)
+                        .put("evidence",new JSONObject().put("commandId",command).put("receiptState",status));
+                    if(receipt!=null&&receipt.has("state"))out.put("result",receipt);
+                    yield out;
+                }
                 case "relay.put" -> {
                     String target=request.getString("target");
                     JSONObject recipient=store.peer(target);
@@ -69,6 +69,28 @@ public final class PeerRpc {
                 default -> throw new SecurityException("unsupported_peer_action");
             };
         }
+    }
+    private JSONObject peer(String peerId)throws Exception{return store.peer(peerId);}
+    private Set<String> authorize(String peerId,JSONObject request,String action)throws Exception{
+        JSONObject peer=store.peer(peerId);
+        boolean pendingV2=peer.optInt("protocolVersion",1)>=2
+            &&"PENDING".equals(peer.optString("pairState"));
+        if((!"ACTIVE".equals(peer.optString("pairState"))&&!pendingV2)
+            ||(peer.optInt("protocolVersion",1)<2&&!"NODE".equals(peer.optString("localRole"))))
+            throw new SecurityException("peer_not_authorized");
+        boolean relayAction=action.startsWith("relay.");
+        // Relay authorization is orthogonal to SMS/management grants.
+        if(relayAction&&(!peer.optBoolean("relayLiteAllowRemote",false)
+            ||!RelayLiteMailbox.get(c).enabled()))
+            throw new SecurityException("relay_lite_not_authorized");
+        if(!relayAction&&!"peer.revoke".equals(action)&&!PeerGrantPolicy.allows(peer,action,true))
+            throw new SecurityException("peer_permission_denied");
+        // Only an authenticated transport should invoke dispatch; in a v2
+        // pending relationship that proves the responder accepted the QR.
+        if(pendingV2){peer.put("pairState","ACTIVE");store.update(peer);}
+        String granted=peer.optInt("protocolVersion",1)>=2
+            ?peer.optString("grantsToRemote",""):peer.optString("permissions","");
+        return new HashSet<>(Arrays.asList(granted.split(",")));
     }
     private static void require(Set<String> grants,String permission){if(!grants.contains(permission))throw new SecurityException("peer_permission_denied");}
     /** The paired controller learns the binding id only over the authenticated pair channel. */
@@ -109,17 +131,30 @@ public final class PeerRpc {
     }
     private JSONObject send(String peer,String id,JSONObject req)throws Exception{
         long now=System.currentTimeMillis()/1000,expires=req.getLong("commandExpires");
-        String digest=PeerCrypto.digest(PeerCrypto.utf8(req.toString()));JSONObject receipt=store.receipt(peer,id,digest);if(receipt!=null)return receipt;
-        if(expires<now||expires>now+300)return new JSONObject().put("state","expired");
-        JSONObject existing=store.claim(peer,id,digest);if(existing!=null)return existing;
-        JSONObject result;
+        String digest=PeerCrypto.digest(PeerCrypto.utf8(req.toString()));
         String localId="p2p-"+PeerCrypto.digest(PeerCrypto.utf8(peer+"|"+id));
+        // Only brief PeerStore operations happen while holding its monitor. The
+        // actual radio side effect and LocalStore locks run after releasing it.
+        synchronized(store){
+            Set<String> current=authorize(peer,req,"sms.send");require(current,"send");
+            JSONObject receipt=store.receipt(peer,id,digest);if(receipt!=null)return receipt;
+            if(expires<now||expires>now+300)return new JSONObject().put("state","expired");
+            JSONObject existing=store.claim(peer,id,digest);if(existing!=null)return existing;
+            store.linkLocalCommand(peer,id,localId);
+        }
+        JSONObject result;
         try{
             SmsSendPolicy.requireCanSend(c);long revision=req.getLong("channelRevision");if(revision<1)throw new SecurityException("channel_identity_required");ChannelIdentity.Channel channel=ChannelIdentity.resolve(c,req.getString("channelId"),revision);if(channel==null)throw new SecurityException("subscription_changed");
             if(!SmsRateLimiter.claim(c,channel.channelId))throw new SecurityException("sms_hourly_limit");
-            if(!LocalStore.get(c).claimCommand(localId,"sms.send"))result=new JSONObject().put("state","indeterminate");
-            else{SmsSender.send(c,localId,channel.subscriptionId,req.getString("to"),req.getString("body"));LocalStore.get(c).finishCommand(localId,"submitted");result=new JSONObject().put("state","submitted").put("commandId",id);}
+            if(!LocalStore.get(c).claimCommand(localId,"sms.send")){
+                String localState=LocalStore.get(c).commandState(localId);
+                if(localState!=null&&OperationContract.isCanonical(localState)&&!"claimed".equals(localState))
+                    result=new JSONObject().put("state",localState).put("commandId",id).put("receiptState",localState);
+                else result=new JSONObject().put("state","indeterminate").put("reason","previous_dispatch_unconfirmed");
+            }
+            else{SmsSender.send(c,localId,channel.subscriptionId,req.getString("to"),req.getString("body"));LocalStore.get(c).finishCommand(localId,"submitted");result=new JSONObject().put("state","submitted").put("commandId",id).put("localAccepted",true);}
         }catch(Exception error){result=new JSONObject().put("state","failed").put("reason",error instanceof SecurityException?"permission_or_sim_policy_rejected":"sms_submission_failed");LocalStore.get(c).finishCommand(localId,"failed");}
-        store.finish(peer,id,result);return result;
+        synchronized(store){store.finish(peer,id,result);}
+        return result;
     }
 }

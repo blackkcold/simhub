@@ -32,6 +32,7 @@ import passkeys
 import controller_auth
 import global_vault
 import vault_settings
+import operations
 from argon2 import PasswordHasher, exceptions as argon2_errors
 import shared_pool
 import update_bridge
@@ -91,6 +92,7 @@ OFFLINE_AFTER = int(os.getenv("SIMHUB_OFFLINE_AFTER", "180"))
 EVENT_RETENTION_DAYS = max(0, int(os.getenv("SIMHUB_EVENT_RETENTION_DAYS", "0")))
 AUDIT_RETENTION_DAYS = max(0, int(os.getenv("SIMHUB_AUDIT_RETENTION_DAYS", "180")))
 COMMAND_RETENTION_DAYS = max(1, int(os.getenv("SIMHUB_COMMAND_RETENTION_DAYS", "30")))
+OPERATION_RETENTION_DAYS = max(1, int(os.getenv("SIMHUB_OPERATION_RETENTION_DAYS", "30")))
 MAINTENANCE_INTERVAL = max(300, min(int(os.getenv("SIMHUB_MAINTENANCE_INTERVAL", "3600")), 86400))
 REQUIRE_TOTP = os.getenv("SIMHUB_REQUIRE_TOTP", "true").lower() in {"1","true","yes","on"}
 TRUSTED_PROXY_CIDRS = tuple(x.strip() for x in os.getenv("SIMHUB_TRUSTED_PROXIES", "127.0.0.1/32,::1/128").split(",") if x.strip())
@@ -186,6 +188,38 @@ _sse_lock = threading.Lock()
 _sse_clients: dict[str,int] = {}
 _db_busy_lock = threading.Lock()
 _db_busy_errors = 0
+# Responses requested inside an open_db transaction are buffered and written
+# only after commit/rollback and close, so slow clients or broken pipes can
+# never hold SQLite's write lock or trigger a rollback after a response.
+_http_defer = threading.local()
+
+
+def _db_scope_enter() -> bool:
+    queue = getattr(_http_defer, "queue", None)
+    if queue is None:
+        _http_defer.queue = []
+        _http_defer.depth = 1
+        return True
+    _http_defer.depth = getattr(_http_defer, "depth", 1) + 1
+    return False
+
+
+def _db_scope_leave(outer: bool, committed: bool) -> None:
+    if not outer:
+        _http_defer.depth = getattr(_http_defer, "depth", 2) - 1
+        return
+    pending = getattr(_http_defer, "queue", [])
+    for attr in ("queue", "depth"):
+        try:
+            delattr(_http_defer, attr)
+        except AttributeError:
+            pass
+    if committed:
+        for callback in pending:
+            try:
+                callback()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
 
 def rate_allowed(bucket: str, key: str, max_requests: int, window: int = 60) -> bool:
     """Bounded memory limiter; deny new keys when saturated."""
@@ -358,9 +392,12 @@ def open_db():
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA foreign_keys=ON")
     con.execute("PRAGMA busy_timeout=5000")
+    outer = _db_scope_enter()
+    committed = False
     try:
         yield con
         con.commit()
+        committed = True
     except Exception as exc:
         if isinstance(exc,sqlite3.OperationalError) and (
                 "locked" in str(exc).lower() or "busy" in str(exc).lower()):
@@ -371,6 +408,7 @@ def open_db():
         raise
     finally:
         con.close()
+        _db_scope_leave(outer, committed)
 
 
 @contextmanager
@@ -554,16 +592,17 @@ def init_db() -> None:
         vault_settings.init(con)
         _add_column(con,"admin_sessions","controller_id","TEXT NOT NULL DEFAULT ''")
         _add_column(con,"location_purge","active_epoch","TEXT NOT NULL DEFAULT ''")
-        con.execute("PRAGMA user_version=13")
+        con.execute("PRAGMA user_version=14")
     run_maintenance()
 
 
 def run_maintenance() -> dict[str,int]:
-    ts=now(); result={"events":0,"audit":0,"commands":0,"commandTombstones":0,"sessions":0,"enrollments":0,"pendingTokens":0,"resetTombstones":0}
+    ts=now(); result={"events":0,"audit":0,"commands":0,"commandTombstones":0,"operations":0,"expiredOperations":0,"sessions":0,"enrollments":0,"pendingTokens":0,"resetTombstones":0}
     with open_db() as con:
         # Maintenance must advance expired commands without a controller read.
         con.execute("BEGIN IMMEDIATE")
         result["expiredCommands"]=expire_commands(con,ts)
+        result["expiredOperations"]=expire_operations(con,ts)
         if EVENT_RETENTION_DAYS>0:
             result["events"]=con.execute("DELETE FROM events WHERE received_at<?",(ts-EVENT_RETENTION_DAYS*86400,)).rowcount
         if AUDIT_RETENTION_DAYS>0:
@@ -571,13 +610,21 @@ def run_maintenance() -> dict[str,int]:
         con.execute("DELETE FROM peer_rpc_responses WHERE expires_at<?",(ts,))
         result["commands"]=con.execute("DELETE FROM commands WHERE created_at<? AND state NOT IN ('queued','dispatched')",(ts-COMMAND_RETENTION_DAYS*86400,)).rowcount
         result["commandTombstones"]=con.execute("DELETE FROM command_tombstones WHERE retain_until<=?",(ts,)).rowcount
+        result["operations"]=con.execute("DELETE FROM operations WHERE retain_until>0 AND retain_until<=? AND state NOT IN ('queued','dispatched','submitted')",(ts,)).rowcount
         result["notificationTombstones"]=notification_outbox.maintenance(con,ts)
         result["sessions"]=con.execute("DELETE FROM admin_sessions WHERE expires_at<=? OR last_seen_at<=? OR admin_fingerprint!=?",(ts,ts-SESSION_IDLE_TTL,session_fingerprint())).rowcount
         con.execute("DELETE FROM admin_login_challenges WHERE expires_at<=?",(ts,))
         controller_auth.maintenance(con,ts)
         result["enrollments"]=con.execute("DELETE FROM enrollment_tokens WHERE expires_at<?",(ts-86400,)).rowcount
         con.execute("DELETE FROM pairing_requests WHERE expires_at<?",(ts-86400,))
+        expiring_tokens=[r["id"] for r in con.execute(
+            "SELECT id FROM devices WHERE pending_token_expires_at>0 AND pending_token_expires_at<?",
+            (ts,)).fetchall()]
         result["pendingTokens"]=con.execute("UPDATE devices SET pending_token_hash='',pending_token_expires_at=0 WHERE pending_token_expires_at>0 AND pending_token_expires_at<?",(ts,)).rowcount
+        for device_id in expiring_tokens:
+            resolve_active_operations(con, device_id, ts, "expired",
+                                      {"reason": "pending_token_expired"},
+                                      types={"device.token.rotate"})
         result["resetTombstones"]=con.execute("DELETE FROM device_reset_tombstones WHERE expires_at<?",(ts,)).rowcount
         result["peerSignals"]=peer_signaling.maintenance(con,ts)
     return result
@@ -991,14 +1038,124 @@ def normalize_wrapped_key(key_id: Any, wrapped: Any) -> tuple[str,dict[str,Any]]
     return kid,wrapped
 
 
+def sync_node_key_operation(con: sqlite3.Connection, command_id: str, state: str, ts: int,
+                            reason: str = "") -> None:
+    """Mirror a command-backed node-key rotation into its operation receipt."""
+    if not command_id or state not in operations.CANONICAL_STATE_SET:
+        return
+    try:
+        rows = con.execute(
+            "SELECT id FROM operations WHERE command_id=? AND type='node_key.rotate'",
+            (command_id,)).fetchall()
+    except sqlite3.OperationalError:
+        return  # minimal legacy-schema test fixtures have no operations table
+    if not rows:
+        return
+    evidence: dict[str, Any] = {"commandId": command_id}
+    if reason:
+        evidence["reason"] = reason[:120]
+    retain = (ts + OPERATION_RETENTION_DAYS * 86400
+              if state in {"succeeded", "failed", "rejected", "expired", "outcome_unknown"} else 0)
+    for row in rows:
+        operations.transition_operation(con, row[0], state=state, evidence=evidence,
+                                        now_ts=ts, retain_until=retain)
+
+
+def resolve_active_operations(con: sqlite3.Connection, device_id: str, ts: int, state: str,
+                              evidence: dict[str, Any], *, types: set[str] | None = None) -> int:
+    """Resolve active operation rows for a device, choosing a legal terminal state."""
+    clauses = ["subject_kind='device'", "subject_id=?",
+               "state IN ('queued','dispatched','submitted')"]
+    args: list[Any] = [device_id]
+    if types:
+        type_list = sorted(types)
+        clauses.append("type IN (" + ",".join("?" for _ in type_list) + ")")
+        args.extend(type_list)
+    rows = con.execute("SELECT id,state FROM operations WHERE " + " AND ".join(clauses),
+                       args).fetchall()
+    for row in rows:
+        target = state
+        if operations.transition_disposition(row["state"], target) == "ignored":
+            target = "outcome_unknown"
+            if operations.transition_disposition(row["state"], target) == "ignored":
+                target = "failed"
+                if operations.transition_disposition(row["state"], target) == "ignored":
+                    continue
+        operations.transition_operation(con, row["id"], state=target, evidence=evidence,
+                                        now_ts=ts, retain_until=ts+OPERATION_RETENTION_DAYS*86400)
+    return len(rows)
+
+
+def expire_operations(con: sqlite3.Connection, ts: int) -> int:
+    """Move stale active operations to a terminal state before retention pruning."""
+    rows = con.execute(
+        "SELECT id,state,expires_at,retain_until FROM operations "
+        "WHERE state IN ('queued','dispatched','submitted') "
+        "AND ((expires_at>0 AND expires_at<=?) OR (retain_until>0 AND retain_until<=?))",
+        (ts, ts)).fetchall()
+    for row in rows:
+        target = "expired"
+        if operations.transition_disposition(row["state"], target) == "ignored":
+            target = "outcome_unknown"
+        past_retention = row["retain_until"] > 0 and row["retain_until"] <= ts
+        operations.transition_operation(
+            con, row["id"], state=target, evidence={"reason": "operation_expired"},
+            now_ts=ts, retain_until=0 if past_retention else ts+OPERATION_RETENTION_DAYS*86400)
+    return len(rows)
+
+
+def complete_token_rotation_operations(con: sqlite3.Connection, device_id: str, ts: int, issued: int,
+                                       op_id: str | None, request_digest: str,
+                                       actor_kind: str, actor_id_safe: str) -> str:
+    """Close every pending token-rotation operation and record an explicit commit op."""
+    active = con.execute(
+        "SELECT id FROM operations WHERE type='device.token.rotate' AND subject_kind='device' "
+        "AND subject_id=? AND state IN ('queued','dispatched','submitted') ORDER BY updated_at ASC",
+        (device_id,)).fetchall()
+    for row in active:
+        operations.transition_operation(con, row[0], state="succeeded",
+                                        evidence={"tokenIssuedAt": issued}, now_ts=ts,
+                                        retain_until=ts+OPERATION_RETENTION_DAYS*86400)
+    if op_id:
+        operations.create_operation(
+            con, operation_id=op_id, operation_type="device.token.rotate",
+            subject_kind="device", subject_id=device_id, actor_kind=actor_kind,
+            actor_id_safe=actor_id_safe, request_digest=request_digest, state="succeeded",
+            evidence={"tokenIssuedAt": issued}, now_ts=ts,
+            retain_until=ts+OPERATION_RETENTION_DAYS*86400)
+        return op_id
+    if active:
+        return active[0][0]
+    new_id = operations.new_operation_id()
+    operations.create_operation(
+        con, operation_id=new_id, operation_type="device.token.rotate",
+        subject_kind="device", subject_id=device_id, actor_kind=actor_kind,
+        actor_id_safe=actor_id_safe, request_digest=request_digest, state="succeeded",
+        evidence={"tokenIssuedAt": issued}, now_ts=ts,
+        retain_until=ts+OPERATION_RETENTION_DAYS*86400)
+    return new_id
+
+
 def expire_commands(con: sqlite3.Connection, ts: int, device_id: str | None = None) -> int:
     """Stop delivery at expiry without asserting that a dispatched command did not run."""
     scope = " AND device_id=?" if device_id is not None else ""
+    lookup_args = (ts, device_id) if device_id is not None else (ts,)
+    queued_ids = [r[0] for r in con.execute(
+        "SELECT id FROM commands WHERE state='queued' AND expires_at<=?" + scope,
+        lookup_args).fetchall()]
+    dispatched_ids = [r[0] for r in con.execute(
+        "SELECT id FROM commands WHERE state='dispatched' AND expires_at<=?" + scope,
+        lookup_args).fetchall()]
     args = (ts, ts, device_id) if device_id is not None else (ts, ts)
     queued=con.execute("UPDATE commands SET state='expired',ack_at=? "
                 "WHERE state='queued' AND expires_at<=?" + scope, args).rowcount
     uncertain=con.execute("UPDATE commands SET state='outcome_unknown',ack_at=? "
                 "WHERE state='dispatched' AND expires_at<=?" + scope, args).rowcount
+    for command_id in queued_ids:
+        sync_node_key_operation(con, command_id, "expired", ts, "command_expired")
+    for command_id in dispatched_ids:
+        sync_node_key_operation(con, command_id, "outcome_unknown", ts,
+                                "command_dispatch_outcome_unknown")
     return queued+uncertain
 
 
@@ -1117,6 +1274,44 @@ def http_log_field(value: Any, limit: int) -> str:
     return "".join(char if char.isprintable() else f"\\u{ord(char):04x}" for char in text)
 
 
+def operation_actor(handler: Any) -> tuple[str, str]:
+    """Return a safe actor identity for real HTTP handlers and test fixtures."""
+    headers = handler.headers
+    if direct_admin_auth(headers):
+        return "admin", "direct"
+    token = _cookie_session(headers)
+    if token:
+        with open_db() as con:
+            row = con.execute("SELECT controller_id FROM admin_sessions WHERE token_hash=?",
+                              (sha256_text(token),)).fetchone()
+        if row and row["controller_id"]:
+            return "controller", str(row["controller_id"])[:128]
+        if row:
+            return "admin", "session"
+    if headers.get("Authorization", "").startswith("Device "):
+        return "device", str(headers.get("X-SimHub-Device-Id", ""))[:128]
+    return "admin", "session"
+
+
+def operation_id_from_request(handler: Any, body: dict[str, Any] | None = None) -> tuple[bool, str | None]:
+    raw = handler.headers.get("X-SimHub-Operation-Id", "").strip()
+    if not raw and isinstance(body, dict):
+        raw = str(body.get("operationId") or "").strip()
+    if not raw:
+        return True, None
+    if not re.fullmatch(r"[A-Za-z0-9_.:-]{8,160}", raw):
+        handler.send_error_json(400, "invalid_operation_id", "operationId must be 8-160 safe characters")
+        return False, None
+    return True, raw
+
+
+def operation_replay_response(existing: dict[str, Any], base: dict[str, Any]) -> dict[str, Any]:
+    out = dict(base)
+    out["operationId"] = existing["operationId"]
+    out["duplicate"] = True
+    return out
+
+
 class SimHubHandler(BaseHTTPRequestHandler):
     server_version = "SimHubRelay/0.6.0"
     sys_version = ""
@@ -1151,6 +1346,13 @@ class SimHubHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Security-Policy","default-src 'self'; connect-src 'self'; img-src 'self' data:; frame-src https://www.openstreetmap.org; style-src 'self'; script-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; manifest-src 'self'")
 
     def send_json(self,status:int,obj:Any,extra_headers:dict[str,str]|None=None) -> None:
+        queue = getattr(_http_defer, "queue", None)
+        if queue is not None:
+            queue.append(lambda: self._send_json_now(status, obj, extra_headers))
+            return
+        self._send_json_now(status, obj, extra_headers)
+
+    def _send_json_now(self,status:int,obj:Any,extra_headers:dict[str,str]|None=None) -> None:
         data=json.dumps(obj,ensure_ascii=False,separators=(",",":")).encode()
         self.send_response(status)
         self.send_header("Content-Type","application/json; charset=utf-8")
@@ -1230,6 +1432,93 @@ class SimHubHandler(BaseHTTPRequestHandler):
         device_id=self.headers.get("X-SimHub-Device-Id","")
         auth=self.headers.get("Authorization","")
         return bool(device_id and auth.startswith("Device ") and device_for_token(device_id,auth[7:]))
+
+    def operation_actor(self) -> tuple[str, str]:
+        """Return a safe actor identity; never store tokens or session hashes."""
+        if direct_admin_auth(self.headers):
+            return "admin", "direct"
+        token = _cookie_session(self.headers)
+        if token:
+            with open_db() as con:
+                row = con.execute("SELECT controller_id FROM admin_sessions WHERE token_hash=?",
+                                  (sha256_text(token),)).fetchone()
+            if row and row["controller_id"]:
+                return "controller", str(row["controller_id"])[:128]
+            if row:
+                return "admin", "session"
+        if self.headers.get("Authorization", "").startswith("Device "):
+            return "device", str(self.headers.get("X-SimHub-Device-Id", ""))[:128]
+        return "admin", "session"
+
+    def operation_id_from_request(self, body: dict[str, Any] | None = None) -> tuple[bool, str | None]:
+        raw = self.headers.get("X-SimHub-Operation-Id", "").strip()
+        if not raw and isinstance(body, dict):
+            raw = str(body.get("operationId") or "").strip()
+        if not raw:
+            return True, None
+        if not re.fullmatch(r"[A-Za-z0-9_.:-]{8,160}", raw):
+            self.send_error_json(400, "invalid_operation_id", "operationId must be 8-160 safe characters")
+            return False, None
+        return True, raw
+
+    def operation_replay_response(self, existing: dict[str, Any], base: dict[str, Any]) -> dict[str, Any]:
+        out = dict(base)
+        out["operationId"] = existing["operationId"]
+        out["duplicate"] = True
+        return out
+
+    def get_operation(self, operation_id: str) -> None:
+        ts = now()
+        with open_db() as con:
+            expire_commands(con, ts)
+            row = con.execute(
+                "SELECT id,device_id,type,created_at,expires_at,ack_at,state,result_json FROM commands WHERE id=?",
+                (operation_id,)).fetchone()
+            if row is not None:
+                self.send_json(200, operations.command_operation(row)); return
+            row = con.execute(
+                "SELECT id,device_id,type,created_at,expires_at,ack_at,state,purged_at FROM command_tombstones WHERE id=?",
+                (operation_id,)).fetchone()
+            if row is not None:
+                self.send_json(200, operations.command_operation(row, purged=True)); return
+            result = operations.lookup_operation(con, operation_id)
+        if result is None:
+            self.send_error_json(404, "operation_not_found", "Operation not found"); return
+        self.send_json(200, result)
+
+    def get_operations(self, q: dict[str, list[str]]) -> None:
+        subject_kind = q.get("subject_kind", [""])[0][:40]
+        subject_id = q.get("subject_id", [""])[0][:160]
+        operation_type = q.get("type", [""])[0][:80]
+        state = q.get("state", [""])[0][:40]
+        if state and state not in operations.CANONICAL_STATE_SET:
+            self.send_error_json(400, "invalid_state", "Unknown operation state"); return
+        try:
+            limit = max(1, min(int(q.get("limit", ["20"])[0]), 100))
+        except ValueError:
+            limit = 20
+        with open_db() as con:
+            expire_commands(con, now())
+            items = operations.list_operations(con, subject_kind=subject_kind, subject_id=subject_id,
+                                               operation_type=operation_type, state=state, limit=limit)
+            if subject_kind in ("", "device"):
+                clauses = []
+                values: list[Any] = []
+                if subject_id:
+                    clauses.append("device_id=?"); values.append(subject_id)
+                if operation_type:
+                    clauses.append("type=?"); values.append(operation_type)
+                if state:
+                    clauses.append("state=?"); values.append(state)
+                where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+                for table, purged in (("commands", False), ("command_tombstones", True)):
+                    extra_cols = ",purged_at" if purged else ",result_json"
+                    rows = con.execute(
+                        f"SELECT id,device_id,type,created_at,expires_at,ack_at,state{extra_cols} FROM {table}{where} ORDER BY created_at DESC LIMIT ?",
+                        (*values, limit)).fetchall()
+                    items.extend(operations.command_operation(row, purged=purged) for row in rows)
+            items.sort(key=lambda item: (item.get("updatedAt") or 0, item.get("createdAt") or 0), reverse=True)
+        self.send_json(200, {"operations": items[:limit]})
 
     def route(self) -> tuple[str,list[str],dict[str,list[str]]]:
         parsed=urllib.parse.urlsplit(self.path)
@@ -1434,7 +1723,7 @@ class SimHubHandler(BaseHTTPRequestHandler):
                 with open_db() as con:
                     version=con.execute("PRAGMA user_version").fetchone()[0]
                     con.execute("SELECT 1").fetchone()
-                if version<13:
+                if version<14:
                     self.send_error_json(503,"schema_not_ready","Database schema is not current"); return
                 self.send_json(200,{"ok":True,"version":APP_VERSION,"channel":RELEASE_CHANNEL,"schemaVersion":version,"time":now()}); return
             except Exception:
@@ -1570,6 +1859,12 @@ class SimHubHandler(BaseHTTPRequestHandler):
         if path=="/api/v1/audit":
             if not self.require_admin(): return
             self.get_audit(q); return
+        if path=="/api/v1/operations":
+            if not self.require_admin(): return
+            self.get_operations(q); return
+        if len(p)==4 and p[:3]==["api","v1","operations"]:
+            if not self.require_admin(): return
+            self.get_operation(p[3]); return
         if len(p)==7 and p[:3]==["api","v1","devices"] and p[4]=="commands" and p[6]=="peer-response":
             if not self.require_admin():return
             with open_db() as con:frame=peer_relay.response(con,p[3],p[5],now())
@@ -1587,7 +1882,9 @@ class SimHubHandler(BaseHTTPRequestHandler):
         if len(p)>=5 and p[:3]==["api","v1","controllers"] and p[3]=="peer-signaling":
             self.peer_signaling_controller(p,q); return
         if path=="/api/v1/ota":
-            if self.device_auth_from_headers():
+            if self.headers.get("Authorization","").startswith("Device "):
+                device_id=self.headers.get("X-SimHub-Device-Id","")
+                if not device_id or not self.require_device(device_id): return
                 self.get_ota(); return
             if not self.require_admin(): return
             self.get_ota(); return
@@ -1755,22 +2052,65 @@ class SimHubHandler(BaseHTTPRequestHandler):
             version=body.get("version")
             if not isinstance(version,str) and version is not None:
                 self.send_error_json(400,"invalid_version","Version must be a string");return
+            op_ok,op_id=operation_id_from_request(self,body)
+            if not op_ok:return
+            actor_kind,actor_id_safe=operation_actor(self)
+            ts=now();action="apply" if path.endswith("/apply") else "ignore"
+            op_type="server.update."+action
+            request_digest=operations.request_hash({"action":"update."+action,"body":body})
+            duplicate_op=None; created_op=None; op_record_id=op_id or operations.new_operation_id()
             try:
-                if path.endswith("/apply"):
-                    if not version or not update_bridge.CHANNEL_VERSION.fullmatch(version):
-                        raise ValueError("Specify a valid version")
+                with open_db() as con:
+                    con.execute("BEGIN IMMEDIATE")
+                    duplicate_op=operations.validate_operation_replay(con,operation_id=op_id,
+                        operation_type=op_type,subject_kind="server",subject_id="update",
+                        actor_kind=actor_kind,actor_id_safe=actor_id_safe,request_digest=request_digest)
+                    if duplicate_op is None:
+                        if action=="apply" and (not version or not update_bridge.CHANNEL_VERSION.fullmatch(version)):
+                            self.send_error_json(400,"invalid_version","Specify a valid version");return
+                        created_op=operations.create_operation(con,operation_id=op_record_id,
+                            operation_type=op_type,subject_kind="server",subject_id="update",
+                            actor_kind=actor_kind,actor_id_safe=actor_id_safe,request_digest=request_digest,
+                            state="dispatched",evidence={"requestedVersion":str(version or "")[:64]},now_ts=ts,
+                            retain_until=ts+OPERATION_RETENTION_DAYS*86400)
+            except operations.OperationConflict:
+                self.send_error_json(409,"operation_conflict","operationId was reused with a different request");return
+            if duplicate_op is not None:
+                ev=duplicate_op["evidence"]
+                if duplicate_op["state"] in {"failed","rejected","expired"}:
+                    self.send_json(503,operation_replay_response(duplicate_op,
+                        {"error":"update_failed","message":ev.get("error") or "Update failed"}));return
+                if duplicate_op["state"] not in {"succeeded"}:
+                    self.send_json(409,operation_replay_response(duplicate_op,
+                        {"error":"update_in_progress","message":"Update operation is still in progress"}));return
+                self.send_json(200,operation_replay_response(duplicate_op,
+                    {"ok":True,"version":ev.get("requestedVersion"),"ignored":ev.get("requestedVersion") if action=="ignore" else None}));return
+            try:
+                if action=="apply":
                     result=update_bridge.host("apply",version)
                     if not result.get("ok"):
                         raise RuntimeError(result.get("error","Update agent refused the request"))
+                    evidence={"requestedVersion":version,"updaterPhase":str(result.get("phase") or result.get("status") or "accepted")[:120],"appliedVersion":version}
                 else:
                     update_bridge.set_ignored(version)
                     result={"ok":True,"ignored":version}
-                audit("system.update."+path.rsplit("/",1)[-1],str(version or ""),
-                      "ok",self.ip)
-                self.send_json(200,result)
+                    evidence={"requestedVersion":version or "","stage":"ignored"}
+                with open_db() as con:
+                    con.execute("BEGIN IMMEDIATE")
+                    operations.transition_operation(con,op_record_id,state="succeeded",evidence=evidence,
+                        now_ts=now(),retain_until=now()+OPERATION_RETENTION_DAYS*86400)
+                audit("system.update."+action,str(version or ""),"ok",self.ip)
+                self.send_json(200,{"operationId":op_record_id,**result})
             except (ValueError,OSError,RuntimeError) as err:
-                audit("system.update."+path.rsplit("/",1)[-1],str(version or ""),
-                      "failed",self.ip)
+                try:
+                    with open_db() as con:
+                        con.execute("BEGIN IMMEDIATE")
+                        operations.transition_operation(con,op_record_id,state="failed",
+                            evidence={"requestedVersion":str(version or "")[:64],"error":str(err)[:200]},
+                            now_ts=now(),retain_until=now()+OPERATION_RETENTION_DAYS*86400)
+                except Exception:
+                    pass
+                audit("system.update."+action,str(version or ""),"failed",self.ip)
                 self.send_error_json(503,"update_failed",str(err)[:250])
             return
         if path=="/api/v1/auth/revoke-all":
@@ -1782,6 +2122,14 @@ class SimHubHandler(BaseHTTPRequestHandler):
         if len(p)==5 and p[:3]==["api","v1","devices"] and p[4]=="reset-request":
             if not self.require_stepup(): return
             self.admin_request_reset(p[3]); return
+        if len(p)==5 and p[:3]==["api","v1","devices"] and p[4]=="node-key-rotation":
+            if not self.require_stepup(): return
+            body=self.read_json()
+            if body is None:return
+            self.begin_node_key_rotation(p[3],body); return
+        if len(p)==7 and p[:3]==["api","v1","devices"] and p[4]=="node-key-rotation" and p[6]=="cancel":
+            if not self.require_stepup(): return
+            self.cancel_node_key_rotation(p[3],p[5]); return
         if len(p)==5 and p[:3]==["api","v1","devices"] and p[4]=="reset":
             # Cleanup has its own credential/lifecycle gate inside the write
             # transaction. Revocation must not restore ordinary device rights.
@@ -1790,15 +2138,48 @@ class SimHubHandler(BaseHTTPRequestHandler):
             if not self.require_stepup():return
             body=self.read_json()
             if body is None:return
+            op_ok,op_id=operation_id_from_request(self,body)
+            if not op_ok:return
+            actor_kind,actor_id_safe=operation_actor(self)
+            ts=now()
+            action=path.rsplit("/",1)[-1]
+            op_type={"authorize":"pool.authorize","revoke":"pool.revoke","rotate":"pool.rotate"}[action]
+            subject_kind="pool" if action=="rotate" else "device"
+            subject_id="default" if action=="rotate" else str(body.get("deviceId",""))[:120]
+            request_digest=operations.request_hash({"action":"pool."+action,"body":body})
+            duplicate_op=None; created_op=None; result=None
             try:
                 with open_db() as con:
                     con.execute("BEGIN IMMEDIATE")  # serialize membership and key epoch
-                    if path.endswith("/authorize"): result=shared_pool.provision(con,body)
-                    elif path.endswith("/revoke"):result=shared_pool.revoke(con,str(body.get("deviceId","")))
-                    else:result=shared_pool.rotate(con,body)
-                audit("pool."+path.rsplit("/",1)[-1],str(body.get("deviceId","")), "ok",self.ip)
-                signal_stream();self.send_json(200,result)
-            except (ValueError,sqlite3.IntegrityError) as err:self.send_error_json(400,"invalid_pool_operation",str(err))
+                    duplicate_op=operations.validate_operation_replay(con,operation_id=op_id,
+                        operation_type=op_type,subject_kind=subject_kind,subject_id=subject_id,
+                        actor_kind=actor_kind,actor_id_safe=actor_id_safe,request_digest=request_digest)
+                    if duplicate_op is None:
+                        if action=="rotate" and op_id and "expectedEpoch" not in body:
+                            self.send_error_json(400,"invalid_pool_operation","expectedEpoch is required for idempotent rotation");return
+                        if action=="authorize": result=shared_pool.provision(con,body)
+                        elif action=="revoke": result=shared_pool.revoke(con,str(body.get("deviceId","")))
+                        else: result=shared_pool.rotate(con,body)
+                        evidence={}
+                        for key in ("epoch","epochBefore","epochAfter","rotationRequired","deletedCount","approved"):
+                            if key in result: evidence[key]=result[key]
+                        if action=="rotate": evidence["epochAfter"]=result.get("epoch")
+                        new_op_id=op_id or operations.new_operation_id()
+                        created_op=operations.create_operation(con,operation_id=new_op_id,
+                            operation_type=op_type,subject_kind=subject_kind,subject_id=subject_id,
+                            actor_kind=actor_kind,actor_id_safe=actor_id_safe,request_digest=request_digest,
+                            state="succeeded",evidence=evidence,now_ts=ts,
+                            retain_until=ts+OPERATION_RETENTION_DAYS*86400)
+            except operations.OperationConflict:
+                self.send_error_json(409,"operation_conflict","operationId was reused with a different request");return
+            except (ValueError,sqlite3.IntegrityError) as err:self.send_error_json(400,"invalid_pool_operation",str(err));return
+            if duplicate_op is not None:
+                ev=duplicate_op["evidence"]
+                base={"ok":True,"deviceId":subject_id,"epoch":ev.get("epochAfter",ev.get("epoch",0))}
+                if "rotationRequired" in ev:base["rotationRequired"]=ev["rotationRequired"]
+                self.send_json(200,operation_replay_response(duplicate_op,base));return
+            audit("pool."+action,str(body.get("deviceId","")), "ok",self.ip)
+            signal_stream();result={"operationId":created_op["operationId"],**result};self.send_json(200,result)
             return
         if len(p)==6 and p[:3]==["api","v1","devices"] and p[4:6]==["pool","request"]:
             if not self.require_device(p[3]):return
@@ -1806,10 +2187,37 @@ class SimHubHandler(BaseHTTPRequestHandler):
             if body is None:return
             if type(body.get("enabled")) is not bool:
                 self.send_error_json(400,"invalid_request","enabled must be boolean");return
-            with open_db() as con:
-                con.execute("BEGIN IMMEDIATE")
-                result=shared_pool.request(con,p[3],body["enabled"])
-            signal_stream();self.send_json(200,result);return
+            op_ok,op_id=operation_id_from_request(self,body)
+            if not op_ok:return
+            actor_kind,actor_id_safe=operation_actor(self)
+            ts=now();request_digest=operations.request_hash({"action":"pool.request","deviceId":p[3],"body":body})
+            duplicate_op=None; created_op=None; result=None
+            try:
+                with open_db() as con:
+                    con.execute("BEGIN IMMEDIATE")
+                    duplicate_op=operations.validate_operation_replay(con,operation_id=op_id,
+                        operation_type="pool.request",subject_kind="device",subject_id=p[3],
+                        actor_kind=actor_kind,actor_id_safe=actor_id_safe,request_digest=request_digest)
+                    if duplicate_op is None:
+                        result=shared_pool.request(con,p[3],body["enabled"])
+                        evidence={"rotationRequired":shared_pool.rotation_required(con),
+                                  "requested":bool(body["enabled"]), "approved":bool(result.get("approved",False)),
+                                  "reason":"pool_opt_in" if body["enabled"] else "pool_opt_out"}
+                        new_op_id=op_id or operations.new_operation_id()
+                        created_op=operations.create_operation(con,operation_id=new_op_id,
+                            operation_type="pool.request",subject_kind="device",subject_id=p[3],
+                            actor_kind=actor_kind,actor_id_safe=actor_id_safe,request_digest=request_digest,
+                            state="succeeded",evidence=evidence,now_ts=ts,
+                            retain_until=ts+OPERATION_RETENTION_DAYS*86400)
+            except operations.OperationConflict:
+                self.send_error_json(409,"operation_conflict","operationId was reused with a different request");return
+            if duplicate_op is not None:
+                ev=duplicate_op["evidence"]
+                self.send_json(200,operation_replay_response(duplicate_op,{"ok":True,
+                    "requested":bool(ev.get("requested",body["enabled"])),
+                    "approved":bool(ev.get("approved",False)),
+                    "rotationRequired":bool(ev.get("rotationRequired",False))}));return
+            signal_stream();self.send_json(200,{"operationId":created_op["operationId"],**result});return
         if len(p)==6 and p[:3]==["api","v1","devices"] and p[4:6]==["pool","messages"]:
             if not self.require_device(p[3]):return
             body=self.read_json()
@@ -1889,10 +2297,16 @@ class SimHubHandler(BaseHTTPRequestHandler):
                 name=body.get("name")
                 if not isinstance(name,str) or not name.strip() or len(name)>80:
                     self.send_error_json(400,"invalid_name","Device name must contain 1-80 characters");return
-                self.patch_device(p[3],{"name":name.strip()});return
+                payload={"name":name.strip()}
+                if isinstance(body.get("operationId"),str) and body["operationId"].strip():
+                    payload["operationId"]=body["operationId"].strip()
+                self.patch_device(p[3],payload);return
             if operation=="revoke":
                 if not self.require_stepup():return
-                self.patch_device(p[3],{"revoke":True});return
+                payload={"revoke":True}
+                if isinstance(body.get("operationId"),str) and body["operationId"].strip():
+                    payload["operationId"]=body["operationId"].strip()
+                self.patch_device(p[3],payload);return
             self.send_error_json(400,"unsupported_action","Unsupported native management action");return
         if len(p)==5 and p[:3]==["api","v1","devices"] and p[4]=="commands":
             if not self.require_admin():return
@@ -1941,13 +2355,37 @@ class SimHubHandler(BaseHTTPRequestHandler):
             try: before=int(q.get("before",["0"])[0])
             except ValueError:
                 self.send_error_json(400,"invalid_query","before must be a Unix timestamp");return
-            if before<=0 or before>now()+300:
+            if before<=0 or before>now():
                 self.send_error_json(400,"invalid_query","before must be a valid past Unix timestamp");return
-            with open_db() as con:
-                cur=con.execute("DELETE FROM events WHERE received_at<?",(before,))
-                deleted=cur.rowcount
+            op_ok,op_id=operation_id_from_request(self)
+            if not op_ok:return
+            actor_kind,actor_id_safe=operation_actor(self)
+            ts=now(); request_digest=operations.request_hash({"action":"events.purge","before":before})
+            duplicate_op=None; created_op=None; deleted=0
+            try:
+                with open_db() as con:
+                    con.execute("BEGIN IMMEDIATE")
+                    duplicate_op=operations.validate_operation_replay(con,operation_id=op_id,
+                        operation_type="privacy.events_purge",subject_kind="server",subject_id="events",
+                        actor_kind=actor_kind,actor_id_safe=actor_id_safe,request_digest=request_digest)
+                    if duplicate_op is None:
+                        cur=con.execute("DELETE FROM events WHERE occurred_at<=?",(before,))
+                        deleted=cur.rowcount
+                        con.execute("INSERT INTO event_purge_fence(id,purged_before,updated_at) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET purged_before=MAX(purged_before,excluded.purged_before),updated_at=excluded.updated_at",(before,ts))
+                        new_op_id=op_id or operations.new_operation_id()
+                        created_op=operations.create_operation(con,operation_id=new_op_id,
+                            operation_type="privacy.events_purge",subject_kind="server",subject_id="events",
+                            actor_kind=actor_kind,actor_id_safe=actor_id_safe,request_digest=request_digest,
+                            state="succeeded",evidence={"eventCutoff":before,"deletedCount":deleted},
+                            now_ts=ts,retain_until=ts+OPERATION_RETENTION_DAYS*86400)
+            except operations.OperationConflict:
+                self.send_error_json(409,"operation_conflict","operationId was reused with a different request");return
+            if duplicate_op is not None:
+                ev=duplicate_op["evidence"]
+                self.send_json(200,operation_replay_response(duplicate_op,
+                    {"ok":True,"deleted":ev.get("deletedCount",0),"before":ev.get("eventCutoff",before)}));return
             audit("events.purge",str(before),"ok",self.ip);signal_stream()
-            self.send_json(200,{"ok":True,"deleted":deleted,"before":before});return
+            self.send_json(200,{"ok":True,"deleted":deleted,"before":before,"operationId":created_op["operationId"]});return
         self.send_error_json(404,"not_found","API endpoint not found")
 
     def do_PATCH(self) -> None:
@@ -2311,6 +2749,7 @@ class SimHubHandler(BaseHTTPRequestHandler):
         # Vault-wrapped envelopes permit offline decryption of pre-rotation SMS.
         history_by_device:dict[str,list[sqlite3.Row]]={}
         with open_db() as con:
+            location_by_device={r["device_id"]:r for r in con.execute("SELECT device_id,purged_at,active_epoch FROM location_purge")}
             history=con.execute("SELECT device_id,key_id,wrapped_key_json FROM device_key_history ORDER BY archived_at DESC").fetchall()
             sms_counts={r["device_id"]:r["total"] for r in con.execute("SELECT device_id,COUNT(*) AS total FROM events WHERE kind LIKE 'sms.%' GROUP BY device_id")}
         for key in history:
@@ -2334,6 +2773,8 @@ class SimHubHandler(BaseHTTPRequestHandler):
                 "pendingTokenRotation":bool(r["pending_token_hash"]),
                 "tokenRotationExpiresAt":r["pending_token_expires_at"] if r["pending_token_hash"] else None,
                 "smsCount":sms_counts.get(r["id"],0),"smsPurgeAt":r["sms_purged_before"],"smsEpoch":r["sms_epoch"],
+                "locationPurgeAt":location_by_device[r["id"]]["purged_at"] if r["id"] in location_by_device else 0,
+                "locationActiveEpoch":(location_by_device[r["id"]]["active_epoch"] or None) if r["id"] in location_by_device else None,
                 "state":safe_json_loads(r["state_json"],{}) if r["state_json"] else None,
                 "historicalWrappedKeys": [
                     {"keyId": k["key_id"], "wrappedKey": safe_json_loads(k["wrapped_key_json"], {})}
@@ -2343,6 +2784,11 @@ class SimHubHandler(BaseHTTPRequestHandler):
         self.send_json(200,{"devices":out,"offlineAfterSeconds":OFFLINE_AFTER})
 
     def patch_device(self,device_id:str,body:dict[str,Any]) -> None:
+        op_ok,op_id=operation_id_from_request(self, body)
+        if not op_ok:return
+        actor_kind,actor_id_safe=operation_actor(self)
+        op_ts=now()
+        request_digest=operations.request_hash({"action":"patch_device","deviceId":device_id,"body":body})
         sets=[]; vals=[]
         if "name" in body: sets.append("name=?"); vals.append(str(body["name"])[:80])
         if "group" in body: sets.append("group_name=?"); vals.append(str(body["group"])[:80])
@@ -2357,91 +2803,329 @@ class SimHubHandler(BaseHTTPRequestHandler):
             # must run inside the subsequent BEGIN IMMEDIATE transaction.
             sets.extend(["pending_key_id=?","pending_wrapped_key_json=?"])
             vals.extend([kid,json.dumps(wrapped,separators=(",",":"))])
-        if body.get("revoke") is True: sets.append("revoked_at=?"); vals.append(now())
+        if body.get("revoke") is True: sets.append("revoked_at=?"); vals.append(op_ts)
         if body.get("restore") is True:
             self.send_error_json(400,"reenroll_required","Revoked devices must be re-enrolled"); return
         if not sets:
             self.send_error_json(400,"no_changes","No supported fields supplied"); return
         vals.append(device_id)
         class RotationPrecondition(Exception): pass
+        duplicate_op=None
+        created_operation=None
+        cur=None
         try:
             with open_db() as con:
                 con.execute("BEGIN IMMEDIATE")
-                if "pendingKeyId" in body or "pendingWrappedKey" in body:
-                    current=con.execute(
-                        "SELECT pending_key_id,pending_wrapped_key_json,revoked_at,reset_requested_at FROM devices WHERE id=?",
-                        (device_id,)).fetchone()
-                    if not current:
-                        raise RotationPrecondition(404,"device_not_found","Device not found")
-                    if current["revoked_at"] is not None or current["reset_requested_at"]:
-                        raise RotationPrecondition(409,"device_not_active","Device is not active")
-                    # A different envelope under the same key ID is also a
-                    # conflicting rotation; only an identical retry is idempotent.
-                    if current["pending_key_id"] and (
-                        current["pending_key_id"]!=kid or
-                        current["pending_wrapped_key_json"]!=json.dumps(wrapped,separators=(",",":"))):
-                        raise RotationPrecondition(409,"key_rotation_in_progress",
-                                             "A different node-key rotation is already pending")
-                cur=con.execute(f"UPDATE devices SET {','.join(sets)} WHERE id=?",vals)
-                if cur.rowcount and body.get("revoke") is True:
-                    shared_pool.member_departure(con,device_id)
-                    peer_signaling.forget_device(con,device_id)
-                    # A command already handed out may have reached the radio.
-                    # Only commands never dispatched can be called rejected.
-                    con.execute("UPDATE commands SET state='rejected',ack_at=?,result_json=? WHERE device_id=? AND state='queued'",
-                        (now(),json.dumps({"reason":"device_revoked"}),device_id))
-                    con.execute("UPDATE commands SET state='outcome_unknown',ack_at=?,result_json=? WHERE device_id=? AND state='dispatched'",
-                        (now(),json.dumps({"reason":"device_revoked_after_dispatch"}),device_id))
+                duplicate_op=operations.validate_operation_replay(con,operation_id=op_id,
+                    operation_type=("device.revoke" if body.get("revoke") is True else
+                        ("node_key.rotate" if ("pendingKeyId" in body or "pendingWrappedKey" in body) else "device.rename")),
+                    subject_kind="device",subject_id=device_id,
+                    actor_kind=actor_kind,actor_id_safe=actor_id_safe,
+                    request_digest=request_digest)
+                if duplicate_op is None:
+                    if "pendingKeyId" in body or "pendingWrappedKey" in body:
+                        current=con.execute(
+                            "SELECT pending_key_id,pending_wrapped_key_json,revoked_at,reset_requested_at FROM devices WHERE id=?",
+                            (device_id,)).fetchone()
+                        if not current:
+                            raise RotationPrecondition(404,"device_not_found","Device not found")
+                        if current["revoked_at"] is not None or current["reset_requested_at"]:
+                            raise RotationPrecondition(409,"device_not_active","Device is not active")
+                        # A different envelope under the same key ID is also a
+                        # conflicting rotation; only an identical retry is idempotent.
+                        if current["pending_key_id"] and (
+                                current["pending_key_id"]!=kid or
+                                current["pending_wrapped_key_json"]!=json.dumps(wrapped,separators=(",",":"))):
+                            raise RotationPrecondition(409,"key_rotation_in_progress",
+                                                       "A different node-key rotation is already pending")
+                    cur=con.execute(f"UPDATE devices SET {','.join(sets)} WHERE id=?",vals)
+                    if cur.rowcount and body.get("revoke") is True:
+                        shared_pool.member_departure(con,device_id)
+                        peer_signaling.forget_device(con,device_id)
+                        # A command already handed out may have reached the radio.
+                        # Only commands never dispatched can be called rejected.
+                        revoked_commands=con.execute("SELECT id,state FROM commands WHERE device_id=? AND state IN ('queued','dispatched')",(device_id,)).fetchall()
+                        con.execute("UPDATE commands SET state='rejected',ack_at=?,result_json=? WHERE device_id=? AND state='queued'",
+                            (op_ts,json.dumps({"reason":"device_revoked"}),device_id))
+                        con.execute("UPDATE commands SET state='outcome_unknown',ack_at=?,result_json=? WHERE device_id=? AND state='dispatched'",
+                            (op_ts,json.dumps({"reason":"device_revoked_after_dispatch"}),device_id))
+                        for revoked in revoked_commands:
+                            sync_node_key_operation(con,revoked["id"],
+                                "rejected" if revoked["state"]=="queued" else "outcome_unknown",
+                                op_ts,"device_revoked")
+                        resolve_active_operations(con,device_id,op_ts,"rejected",
+                            {"reason":"device_revoked"},
+                            types={"device.reset","device.token.rotate","node_key.rotate"})
+                    if cur.rowcount:
+                        if body.get("revoke") is True:
+                            op_type,op_state="device.revoke","succeeded"
+                            evidence={"lifecycleStatus":"revoked","revokedAt":op_ts}
+                            rotation=con.execute("SELECT rotation_required FROM sms_pool_security WHERE pool_id='default'").fetchone()
+                            if rotation is not None and rotation[0]: evidence["rotationRequired"]=True
+                        elif "pendingKeyId" in body or "pendingWrappedKey" in body:
+                            op_type,op_state="node_key.rotate","queued"
+                            evidence={"pendingKeyId":kid}
+                        else:
+                            op_type,op_state="device.rename","succeeded"
+                            evidence={"renamed":True}
+                        new_op_id=op_id or operations.new_operation_id()
+                        retain=op_ts+OPERATION_RETENTION_DAYS*86400
+                        created_operation=operations.create_operation(con,
+                            operation_id=new_op_id,operation_type=op_type,subject_kind="device",subject_id=device_id,
+                            actor_kind=actor_kind,actor_id_safe=actor_id_safe,request_digest=request_digest,
+                            state=op_state,evidence=evidence,now_ts=op_ts,retain_until=retain)
+        except operations.OperationConflict:
+            self.send_error_json(409,"operation_conflict","operationId was reused with a different request");return
         except RotationPrecondition as error:
             # Do not perform HTTP I/O while holding BEGIN IMMEDIATE.
             self.send_error_json(*error.args);return
-        if not cur.rowcount:
+        if duplicate_op is not None:
+            self.send_json(200,operation_replay_response(duplicate_op,{"ok":True}));return
+        if cur is None or not cur.rowcount:
             self.send_error_json(404,"device_not_found","Device not found"); return
         audit("device.patch",device_id,"ok",self.ip); signal_stream()
-        self.send_json(200,{"ok":True})
+        self.send_json(200,{"ok":True,"operationId":created_operation["operationId"]})
+
+    def begin_node_key_rotation(self,device_id:str,body:dict[str,Any]) -> None:
+        op_ok,provided_op=operation_id_from_request(self,body)
+        if not op_ok:return
+        command=body.get("command") if isinstance(body.get("command"),dict) else body
+        try:
+            kid,wrapped=normalize_wrapped_key(body.get("pendingKeyId",""),body.get("pendingWrappedKey",{}))
+        except ValueError as exc:
+            self.send_error_json(400,"invalid_key",str(exc));return
+        if not kid:
+            self.send_error_json(400,"invalid_key","pendingKeyId and pendingWrappedKey are required");return
+        cipher=command.get("ciphertext")
+        if not validate_cipher(cipher):
+            self.send_error_json(400,"invalid_ciphertext","Valid AES-GCM ciphertext envelope required");return
+        ctype=str(command.get("type") or "node.rotate_key")
+        if ctype!="node.rotate_key":
+            self.send_error_json(400,"command_not_allowed","Command must be node.rotate_key");return
+        cid=str(command.get("commandId") or command.get("id") or uuid.uuid4())
+        idem=str(command.get("idempotencyKey") or cid)
+        if len(cid)>160 or len(idem)>160:
+            self.send_error_json(400,"invalid_id","Command IDs too long");return
+        ts=now()
+        try: created=int(command.get("createdAt",ts)); exp=int(command.get("expiresAt") or (ts+COMMAND_TTL))
+        except Exception:
+            self.send_error_json(400,"invalid_time","createdAt/expiresAt must be integers");return
+        if abs(created-ts)>300:
+            self.send_error_json(400,"invalid_created_at","Command createdAt must be close to server time");return
+        if exp<=ts or exp>ts+86400:
+            self.send_error_json(400,"invalid_expiry","Command expiry must be in the next 24h");return
+        op_id=provided_op or operations.new_operation_id()
+        if op_id==cid:
+            self.send_error_json(409,"operation_conflict","node-key rotation operationId must differ from commandId");return
+        actor_kind,actor_id_safe=operation_actor(self)
+        request_digest=operations.request_hash({"action":"node-key-rotation","deviceId":device_id,
+            "pendingKeyId":kid,"pendingWrappedKey":wrapped,
+            "commandId":cid,"type":ctype,"createdAt":created,"expiresAt":exp,
+            "ciphertext":cipher})
+        duplicate_op=None; created_op=None; seq=None
+        try:
+            with open_db() as con:
+                con.execute("BEGIN IMMEDIATE")
+                duplicate_op=operations.validate_operation_replay(con,operation_id=op_id,
+                    operation_type="node_key.rotate",subject_kind="device",subject_id=device_id,
+                    actor_kind=actor_kind,actor_id_safe=actor_id_safe,request_digest=request_digest)
+                if duplicate_op is None:
+                    current=con.execute("SELECT pending_key_id,pending_wrapped_key_json,revoked_at,reset_requested_at,key_id FROM devices WHERE id=?",(device_id,)).fetchone()
+                    if not current:
+                        self.send_error_json(404,"device_not_found","Device not found");return
+                    if current["revoked_at"] is not None or current["reset_requested_at"]:
+                        self.send_error_json(409,"device_not_active","Device is not active");return
+                    wrapped_json=json.dumps(wrapped,separators=(",",":"))
+                    if current["pending_key_id"] and (current["pending_key_id"]!=kid or current["pending_wrapped_key_json"]!=wrapped_json):
+                        self.send_error_json(409,"key_rotation_in_progress","A different node-key rotation is already pending");return
+                    active=con.execute("SELECT id FROM commands WHERE device_id=? AND type='node.rotate_key' AND state IN ('queued','dispatched','submitted') ORDER BY seq DESC LIMIT 1",(device_id,)).fetchone()
+                    if active:
+                        self.send_error_json(409,"key_rotation_in_progress","A node-key rotation command is already active");return
+                    active_op=con.execute("SELECT id FROM operations WHERE type='node_key.rotate' AND subject_kind='device' AND subject_id=? AND state IN ('queued','dispatched','submitted') ORDER BY updated_at DESC LIMIT 1",(device_id,)).fetchone()
+                    if active_op:
+                        self.send_error_json(409,"key_rotation_in_progress","A node-key rotation operation is already active");return
+                    erased=con.execute("SELECT id FROM command_tombstones WHERE id=? OR (device_id=? AND idempotency_key=?)",(cid,device_id,idem)).fetchone()
+                    if erased:
+                        self.send_error_json(409,"command_conflict","Command identity already purged");return
+                    if con.execute("SELECT 1 FROM operations WHERE id=?",(op_id,)).fetchone():
+                        self.send_error_json(409,"operation_conflict","operationId is already used");return
+                    existing_cmd=con.execute("SELECT id FROM commands WHERE id=?",(cid,)).fetchone()
+                    if existing_cmd:
+                        self.send_error_json(409,"command_conflict","Command identity already exists");return
+                    try:
+                        cur=con.execute("INSERT INTO commands(id,device_id,type,created_at,expires_at,idempotency_key,ciphertext_json) VALUES(?,?,?,?,?,?,?)",
+                            (cid,device_id,ctype,created,exp,idem,json.dumps(cipher,separators=(",",":"))))
+                        seq=cur.lastrowid
+                    except sqlite3.IntegrityError:
+                        self.send_error_json(409,"command_conflict","Command identity conflict");return
+                    con.execute("UPDATE devices SET pending_key_id=?,pending_wrapped_key_json=? WHERE id=?",(kid,wrapped_json,device_id))
+                    created_op=operations.create_operation(con,operation_id=op_id,
+                        operation_type="node_key.rotate",subject_kind="device",subject_id=device_id,
+                        actor_kind=actor_kind,actor_id_safe=actor_id_safe,request_digest=request_digest,
+                        state="queued",evidence={"pendingKeyId":kid,"commandId":cid},now_ts=ts,
+                        command_id=cid,retain_until=ts+OPERATION_RETENTION_DAYS*86400)
+        except operations.OperationConflict:
+            self.send_error_json(409,"operation_conflict","operationId was reused with a different request");return
+        if duplicate_op is not None:
+            ev=duplicate_op["evidence"]
+            self.send_json(200,operation_replay_response(duplicate_op,{"ok":True,"commandId":ev.get("commandId",cid),
+                "pendingKeyId":ev.get("pendingKeyId",kid),"state":duplicate_op["state"]}));return
+        audit("command.create",f"{device_id}:{ctype}","ok",self.ip)
+        push_tickle_async(device_id,"command_available");signal_stream()
+        self.send_json(201,{"ok":True,"operationId":created_op["operationId"],"commandId":cid,
+            "pendingKeyId":kid,"serverSequence":seq,"state":"queued"})
+
+    def cancel_node_key_rotation(self,device_id:str,op_id:str) -> None:
+        ts=now()
+        with open_db() as con:
+            con.execute("BEGIN IMMEDIATE")
+            op=operations.lookup_operation(con,op_id)
+            if op is None or op["type"]!="node_key.rotate" or op["subject"]["id"]!=device_id:
+                self.send_error_json(404,"operation_not_found","Operation not found");return
+            if op["state"] not in {"queued","dispatched","submitted"}:
+                self.send_error_json(409,"rotation_already_resolved","Operation is already resolved");return
+            kid=str(op["evidence"].get("pendingKeyId",""))
+            cmd_id=str(op.get("commandId") or op["evidence"].get("commandId") or "")
+            device=con.execute("SELECT key_id,pending_key_id FROM devices WHERE id=?",(device_id,)).fetchone()
+            if not device:
+                self.send_error_json(404,"device_not_found","Device not found");return
+            if kid and device["key_id"]==kid:
+                self.send_error_json(409,"rotation_may_be_active","Node already activated the pending key");return
+            command=None
+            if cmd_id:
+                command=con.execute("SELECT state FROM commands WHERE id=? AND device_id=?",(cmd_id,device_id)).fetchone()
+            # Cancel is safe only while the command has never been delivered to
+            # the radio; a succeeded/unknown claim may already have rotated the key
+            # before the next state upload advertises cryptoKeyId. A PATCH-created
+            # rotation has no command; it is safe to reject only while the pending
+            # key state still matches the operation evidence.
+            if command is None:
+                if cmd_id or not kid or device["pending_key_id"]!=kid:
+                    self.send_error_json(409,"rotation_may_be_active","Rotation command may already have been delivered");return
+            elif command["state"] not in {"queued","rejected","failed","expired"}:
+                self.send_error_json(409,"rotation_may_be_active","Rotation command may already have been delivered");return
+            if command is not None and command["state"]=="queued":
+                con.execute("UPDATE commands SET state='rejected',ack_at=?,result_json=? WHERE id=? AND state='queued'",
+                    (ts,json.dumps({"reason":"rotation_cancelled"}),cmd_id))
+            con.execute("UPDATE devices SET pending_key_id='',pending_wrapped_key_json='{}' WHERE id=? AND pending_key_id=?",
+                (device_id,kid))
+            operations.transition_operation(con,op_id,state="rejected",evidence={"reason":"rotation_cancelled"},
+                now_ts=ts,retain_until=ts+OPERATION_RETENTION_DAYS*86400)
+        audit("device.key_rotation.cancel",device_id,"ok",self.ip);signal_stream()
+        self.send_json(200,{"ok":True,"operationId":op_id,"status":"rejected"})
 
     def purge_device_sms(self, device_id: str) -> None:
+        op_ok,op_id=operation_id_from_request(self, )
+        if not op_ok:return
+        actor_kind,actor_id_safe=operation_actor(self)
+        q=urllib.parse.parse_qs(urllib.parse.urlsplit(getattr(self,"path","")).query)
+        expected=None
+        if "expectedSmsEpoch" in q:
+            try: expected=int(q["expectedSmsEpoch"][0])
+            except (ValueError,IndexError):
+                self.send_error_json(400,"invalid_query","expectedSmsEpoch must be an integer");return
         ts=now()
-        with open_db() as con:
-            # Linearize deletion with enqueue, dispatch and acknowledgement.
-            # The content deletion and replay fence must commit together.
-            con.execute("BEGIN IMMEDIATE")
-            row=con.execute("SELECT reset_requested_at FROM devices WHERE id=?",(device_id,)).fetchone()
-            if not row:
-                self.send_error_json(404,"device_not_found","Device not found"); return
-            if row["reset_requested_at"]:
-                self.send_error_json(409,"device_reset_pending","Device reset in progress"); return
-            deleted=con.execute("DELETE FROM events WHERE device_id=? AND kind LIKE 'sms.%'",(device_id,)).rowcount
-            shared_deleted=con.execute("DELETE FROM sms_pool_messages WHERE device_id=?",(device_id,)).rowcount
-            con.execute("DELETE FROM notification_outbox WHERE device_id=?",(device_id,))
-            con.execute("""INSERT INTO command_tombstones
-                (id,device_id,command_seq,type,created_at,expires_at,idempotency_key,state,ack_at,purged_at,retain_until)
-                SELECT id,device_id,seq,type,created_at,expires_at,idempotency_key,
-                    CASE WHEN state='queued' THEN 'rejected'
-                         WHEN state IN ('dispatched','submitted') THEN 'outcome_unknown'
-                         ELSE state END,
-                    ack_at,?,MAX(expires_at,?)+?
-                FROM commands WHERE device_id=? AND type LIKE 'sms.%'""",
-                (ts,ts,max(1,COMMAND_RETENTION_DAYS)*86400,device_id))
-            cancelled=con.execute("DELETE FROM commands WHERE device_id=? AND type LIKE 'sms.%'",(device_id,)).rowcount
-            con.execute("UPDATE devices SET sms_purged_before=MAX(sms_purged_before,?),sms_epoch=sms_epoch+1 WHERE id=?",(ts,device_id))
+        request_digest=operations.request_hash({"action":"sms.purge","deviceId":device_id,"expectedSmsEpoch":expected})
+        duplicate_op=None; created_op=None; legacy=None
+        try:
+            with open_db() as con:
+                # Linearize deletion with enqueue, dispatch and acknowledgement.
+                # The content deletion and replay fence must commit together.
+                con.execute("BEGIN IMMEDIATE")
+                duplicate_op=operations.validate_operation_replay(con,operation_id=op_id,
+                    operation_type="privacy.sms_purge",subject_kind="device",subject_id=device_id,
+                    actor_kind=actor_kind,actor_id_safe=actor_id_safe,request_digest=request_digest)
+                if duplicate_op is None:
+                    row=con.execute("SELECT sms_purged_before,sms_epoch,reset_requested_at FROM devices WHERE id=?",(device_id,)).fetchone()
+                    if not row:
+                        self.send_error_json(404,"device_not_found","Device not found"); return
+                    if row["reset_requested_at"]:
+                        self.send_error_json(409,"device_reset_pending","Device reset in progress"); return
+                    epoch_before=row["sms_epoch"]
+                    if expected is not None and epoch_before!=expected:
+                        self.send_error_json(409,"sms_epoch_conflict","SMS history changed; refresh before purging"); return
+                    deleted=con.execute("DELETE FROM events WHERE device_id=? AND kind LIKE 'sms.%'",(device_id,)).rowcount
+                    shared_deleted=con.execute("DELETE FROM sms_pool_messages WHERE device_id=?",(device_id,)).rowcount
+                    con.execute("DELETE FROM notification_outbox WHERE device_id=?",(device_id,))
+                    tomb_count=con.execute("""INSERT INTO command_tombstones
+                        (id,device_id,command_seq,type,created_at,expires_at,idempotency_key,state,ack_at,purged_at,retain_until)
+                        SELECT id,device_id,seq,type,created_at,expires_at,idempotency_key,
+                            CASE WHEN state='queued' THEN 'rejected'
+                                 WHEN state IN ('dispatched','submitted') THEN 'outcome_unknown'
+                                 ELSE state END,
+                            ack_at,?,MAX(expires_at,?)+?
+                        FROM commands WHERE device_id=? AND type LIKE 'sms.%'""",
+                        (ts,ts,max(1,COMMAND_RETENTION_DAYS)*86400,device_id)).rowcount
+                    cancelled=con.execute("DELETE FROM commands WHERE device_id=? AND type LIKE 'sms.%'",(device_id,)).rowcount
+                    con.execute("UPDATE devices SET sms_purged_before=MAX(sms_purged_before,?),sms_epoch=sms_epoch+1 WHERE id=?",(ts,device_id))
+                    epoch_after=epoch_before+1
+                    legacy={"deleted":deleted,"sharedDeleted":shared_deleted,"cancelledCommands":cancelled,"purgedBefore":ts,"smsEpoch":epoch_after}
+                    new_op_id=op_id or operations.new_operation_id()
+                    created_op=operations.create_operation(con,operation_id=new_op_id,
+                        operation_type="privacy.sms_purge",subject_kind="device",subject_id=device_id,
+                        actor_kind=actor_kind,actor_id_safe=actor_id_safe,request_digest=request_digest,
+                        state="succeeded",evidence={"smsEpochBefore":epoch_before,"smsEpochAfter":epoch_after,
+                            "deletedCount":deleted,"sharedDeleted":shared_deleted,"cancelledCommands":cancelled,
+                            "commandTombstones":tomb_count,"purgedAt":ts},now_ts=ts,
+                        retain_until=ts+OPERATION_RETENTION_DAYS*86400)
+        except operations.OperationConflict:
+            self.send_error_json(409,"operation_conflict","operationId was reused with a different request");return
+        if duplicate_op is not None:
+            ev=duplicate_op["evidence"]
+            self.send_json(200,operation_replay_response(duplicate_op,{"ok":True,
+                "deleted":ev.get("deletedCount",0),"sharedDeleted":ev.get("sharedDeleted",0),
+                "cancelledCommands":ev.get("cancelledCommands",0),"purgedBefore":ev.get("purgedAt",0),
+                "smsEpoch":ev.get("smsEpochAfter",0)}));return
         audit("device.sms.purge",device_id,"ok",self.ip);signal_stream()
-        self.send_json(200,{"ok":True,"deleted":deleted,"sharedDeleted":shared_deleted,"cancelledCommands":cancelled,"purgedBefore":ts})
+        self.send_json(200,{"ok":True,"operationId":created_op["operationId"],**legacy})
 
     def admin_request_reset(self, device_id: str) -> None:
+        op_ok,op_id=operation_id_from_request(self, )
+        if not op_ok:return
+        actor_kind,actor_id_safe=operation_actor(self)
         ts=now()
-        with open_db() as con:
-            con.execute("BEGIN IMMEDIATE")
-            d=con.execute("SELECT reset_requested_at FROM devices WHERE id=?",(device_id,)).fetchone()
-            if not d:
-                self.send_error_json(404,"device_not_found","Device not found");return
-            if not d["reset_requested_at"]:
-                shared_pool.member_departure(con,device_id)
-                con.execute("UPDATE devices SET reset_requested_at=?,reset_source='admin' WHERE id=?",(ts,device_id))
-                con.execute("UPDATE commands SET state=CASE WHEN state='queued' THEN 'rejected' ELSE 'outcome_unknown' END,ack_at=? WHERE device_id=? AND state IN ('queued','dispatched')",(ts,device_id))
+        request_digest=operations.request_hash({"action":"reset-request","deviceId":device_id})
+        duplicate_op=None; created_op=None
+        try:
+            with open_db() as con:
+                con.execute("BEGIN IMMEDIATE")
+                duplicate_op=operations.validate_operation_replay(con,operation_id=op_id,
+                    operation_type="device.reset",subject_kind="device",subject_id=device_id,
+                    actor_kind=actor_kind,actor_id_safe=actor_id_safe,request_digest=request_digest)
+                if duplicate_op is None:
+                    d=con.execute("SELECT reset_requested_at FROM devices WHERE id=?",(device_id,)).fetchone()
+                    if not d:
+                        self.send_error_json(404,"device_not_found","Device not found");return
+                    effective_ts=ts
+                    if not d["reset_requested_at"]:
+                        shared_pool.member_departure(con,device_id)
+                        con.execute("UPDATE devices SET reset_requested_at=?,reset_source='admin' WHERE id=?",(ts,device_id))
+                        reset_commands=con.execute("SELECT id,state FROM commands WHERE device_id=? AND state IN ('queued','dispatched')",(device_id,)).fetchall()
+                        con.execute("UPDATE commands SET state=CASE WHEN state='queued' THEN 'rejected' ELSE 'outcome_unknown' END,ack_at=? WHERE device_id=? AND state IN ('queued','dispatched')",(ts,device_id))
+                        for reset_command in reset_commands:
+                            sync_node_key_operation(con,reset_command["id"],
+                                "rejected" if reset_command["state"]=="queued" else "outcome_unknown",
+                                ts,"device_reset_requested")
+                        resolve_active_operations(con,device_id,ts,"rejected",
+                            {"reason":"device_reset_requested"},
+                            types={"device.token.rotate","node_key.rotate"})
+                    else:
+                        effective_ts=d["reset_requested_at"]
+                    resolve_active_operations(con,device_id,ts,"expired",
+                        {"reason":"reset_request_superseded"},types={"device.reset"})
+                    new_op_id=op_id or operations.new_operation_id()
+                    created_op=operations.create_operation(con,operation_id=new_op_id,
+                        operation_type="device.reset",subject_kind="device",subject_id=device_id,
+                        actor_kind=actor_kind,actor_id_safe=actor_id_safe,request_digest=request_digest,
+                        state="queued",evidence={"lifecycleStatus":"reset_pending","resetRequestedAt":effective_ts},now_ts=ts,
+                        retain_until=ts+OPERATION_RETENTION_DAYS*86400)
+        except operations.OperationConflict:
+            self.send_error_json(409,"operation_conflict","operationId was reused with a different request");return
+        if duplicate_op is not None:
+            self.send_json(202,operation_replay_response(duplicate_op,{"ok":True,"status":"reset_pending"}));return
         audit("device.reset.request",device_id,"ok",self.ip);signal_stream()
         push_tickle_async(device_id,"reset_requested")
-        self.send_json(202,{"ok":True,"status":"reset_pending"})
+        self.send_json(202,{"ok":True,"status":"reset_pending","operationId":created_op["operationId"]})
 
     def get_device_lifecycle(self, device_id: str) -> None:
         if not rate_allowed("device", device_id+":"+self.ip, 180):
@@ -2467,62 +3151,175 @@ class SimHubHandler(BaseHTTPRequestHandler):
         bearer=self.headers.get("Authorization","")
         if not bearer.startswith("Device ") or not TOKEN_RE.fullmatch(bearer[7:]):
             self.send_error_json(401,"unauthorized","Device token required");return
+        op_ok,op_id=operation_id_from_request(self)
+        if not op_ok:return
+        op_record_id=op_id or operations.new_operation_id()
+        request_digest=operations.request_hash({"action":"reset.complete","deviceId":device_id})
         digest=sha256_text(bearer[7:])
         ts=now()
-        with open_db() as con:
-            con.execute("BEGIN IMMEDIATE")
-            old=con.execute("SELECT token_hash,pending_token_hash,pending_token_expires_at,revoked_at,reset_requested_at,reset_source FROM devices WHERE id=?",(device_id,)).fetchone()
-            dead=con.execute("SELECT 1 FROM device_reset_tombstones WHERE device_id=? AND token_hash=? AND expires_at>?",(device_id,digest,ts)).fetchone()
-            if dead:
-                self.send_json(410,{"resetRequired":True,"status":"deleted"});return
-            cleanup_requested=bool(old and (old["revoked_at"] or old["reset_requested_at"]))
-            if not device_credential_matches(old,digest,allow_pending=cleanup_requested):
-                self.send_error_json(401,"unauthorized","Device credentials not recognized");return
-            revoked_only=bool(old["revoked_at"] and not old["reset_requested_at"])
-            # Revocation's local cleanup receipt does not authorize deleting
-            # retained administrator history. Explicit reset/delete still does.
-            if not revoked_only:
-                purge_device_record(con,device_id,ts)
+        duplicate_op=None
+        revoked_only=False
+        try:
+            with open_db() as con:
+                con.execute("BEGIN IMMEDIATE")
+                old=con.execute("SELECT token_hash,pending_token_hash,pending_token_expires_at,revoked_at,reset_requested_at,reset_source FROM devices WHERE id=?",(device_id,)).fetchone()
+                dead=con.execute("SELECT 1 FROM device_reset_tombstones WHERE device_id=? AND token_hash=? AND expires_at>?",(device_id,digest,ts)).fetchone()
+                if dead:
+                    duplicate_op=operations.validate_operation_replay(con,operation_id=op_id,
+                        operation_type="device.reset_complete",subject_kind="device",subject_id=device_id,
+                        actor_kind="device",actor_id_safe=device_id,request_digest=request_digest)
+                    if duplicate_op is not None:
+                        ev=duplicate_op["evidence"]
+                        base={"ok":True,"status":ev.get("lifecycleStatus","deleted"),
+                              "operationId":duplicate_op["operationId"]}
+                        if base["status"]=="revoked": base["resetRequired"]=True
+                        self.send_json(200,operation_replay_response(duplicate_op,base));return
+                    self.send_json(410,{"resetRequired":True,"status":"deleted"});return
+                cleanup_requested=bool(old and (old["revoked_at"] or old["reset_requested_at"]))
+                if not device_credential_matches(old,digest,allow_pending=cleanup_requested):
+                    self.send_error_json(401,"unauthorized","Device credentials not recognized");return
+                duplicate_op=operations.validate_operation_replay(con,operation_id=op_id,
+                    operation_type="device.reset_complete",subject_kind="device",subject_id=device_id,
+                    actor_kind="device",actor_id_safe=device_id,request_digest=request_digest)
+                if duplicate_op is None:
+                    revoked_only=bool(old["revoked_at"] and not old["reset_requested_at"])
+                    # Revocation's local cleanup receipt does not authorize deleting
+                    # retained administrator history. Explicit reset/delete still does.
+                    if not revoked_only:
+                        purge_device_record(con,device_id,ts)
+                    reset_evidence={"lifecycleStatus":"revoked" if revoked_only else "deleted","resetCompletedAt":ts}
+                    resolve_active_operations(con,device_id,ts,"succeeded",reset_evidence,types={"device.reset"})
+                    resolve_active_operations(con,device_id,ts,"rejected",{"reason":"reset_completed"})
+                    operations.create_operation(con,operation_id=op_record_id,
+                        operation_type="device.reset_complete",subject_kind="device",subject_id=device_id,
+                        actor_kind="device",actor_id_safe=device_id,request_digest=request_digest,
+                        state="succeeded",evidence={"lifecycleStatus":"revoked" if revoked_only else "deleted","resetCompletedAt":ts},
+                        now_ts=ts,retain_until=ts+OPERATION_RETENTION_DAYS*86400)
+        except operations.OperationConflict:
+            self.send_error_json(409,"operation_conflict","operationId was reused with a different request");return
+        if duplicate_op is not None:
+            ev=duplicate_op["evidence"]
+            base={"ok":True,"status":ev.get("lifecycleStatus","deleted"),"operationId":duplicate_op["operationId"]}
+            if base["status"]=="revoked": base["resetRequired"]=True
+            self.send_json(200,operation_replay_response(duplicate_op,base));return
         if revoked_only:
             audit("device.revoke.cleanup",device_id,"ok",self.ip)
-            self.send_json(200,{"ok":True,"status":"revoked","resetRequired":True});return
+            self.send_json(200,{"ok":True,"status":"revoked","resetRequired":True,"operationId":op_record_id});return
         origin="admin" if old and old["reset_source"]=="admin" else "device"
         audit("device.reset.complete."+origin,device_id,"ok",self.ip);signal_stream()
-        self.send_json(200,{"ok":True,"status":"deleted"})
+        self.send_json(200,{"ok":True,"status":"deleted","operationId":op_record_id})
 
     def force_delete_device(self, device_id: str) -> None:
+        op_ok,op_id=operation_id_from_request(self, )
+        if not op_ok:return
+        actor_kind,actor_id_safe=operation_actor(self)
         ts=now()
-        with open_db() as con:
-            con.execute("BEGIN IMMEDIATE")
-            if not purge_device_record(con,device_id,ts):
-                self.send_error_json(404,"device_not_found","Device not found");return
+        request_digest=operations.request_hash({"action":"device.delete","deviceId":device_id})
+        duplicate_op=None; created_op=None
+        try:
+            with open_db() as con:
+                con.execute("BEGIN IMMEDIATE")
+                duplicate_op=operations.validate_operation_replay(con,operation_id=op_id,
+                    operation_type="device.delete",subject_kind="device",subject_id=device_id,
+                    actor_kind=actor_kind,actor_id_safe=actor_id_safe,request_digest=request_digest)
+                if duplicate_op is None:
+                    if not purge_device_record(con,device_id,ts):
+                        self.send_error_json(404,"device_not_found","Device not found");return
+                    resolve_active_operations(con,device_id,ts,"rejected",{"reason":"device_deleted"})
+                    new_op_id=op_id or operations.new_operation_id()
+                    created_op=operations.create_operation(con,operation_id=new_op_id,
+                        operation_type="device.delete",subject_kind="device",subject_id=device_id,
+                        actor_kind=actor_kind,actor_id_safe=actor_id_safe,request_digest=request_digest,
+                        state="succeeded",evidence={"lifecycleStatus":"deleted","deviceMayBeOffline":True,"purgedAt":ts},
+                        now_ts=ts,retain_until=ts+OPERATION_RETENTION_DAYS*86400)
+        except operations.OperationConflict:
+            self.send_error_json(409,"operation_conflict","operationId was reused with a different request");return
+        if duplicate_op is not None:
+            self.send_json(200,operation_replay_response(duplicate_op,
+                {"ok":True,"status":"deleted","deviceMayBeOffline":True}));return
         audit("device.reset.force",device_id,"ok",self.ip);signal_stream()
-        self.send_json(200,{"ok":True,"status":"deleted","deviceMayBeOffline":True})
+        self.send_json(200,{"ok":True,"status":"deleted","deviceMayBeOffline":True,"operationId":created_op["operationId"]})
 
     def prepare_device_token(self,device_id:str) -> None:
-        token=new_token(48);ts=now();expires=ts+3600
-        with open_db() as con:
-            cur=con.execute("UPDATE devices SET pending_token_hash=?,pending_token_expires_at=? WHERE id=? AND revoked_at IS NULL AND reset_requested_at=0 AND token_hash=?",
-                (sha256_text(token),expires,device_id,sha256_text(self.headers.get("Authorization","")[7:])))
-        if not cur.rowcount:
-            self.send_error_json(404,"device_not_found","Active device not found"); return
+        ts=now();expires=ts+3600
+        op_ok,op_id=operation_id_from_request(self)
+        if not op_ok:return
+        request_digest=operations.request_hash({"action":"token.prepare","deviceId":device_id})
+        actor_kind,actor_id_safe="device",device_id
+        duplicate_op=None; op_record_id=op_id or operations.new_operation_id()
+        token=None
+        try:
+            with open_db() as con:
+                con.execute("BEGIN IMMEDIATE")
+                duplicate_op=operations.validate_operation_replay(con,operation_id=op_id,
+                    operation_type="device.token.rotate",subject_kind="device",subject_id=device_id,
+                    actor_kind=actor_kind,actor_id_safe=actor_id_safe,request_digest=request_digest)
+                if duplicate_op is None:
+                    token=new_token(48)
+                    cur=con.execute("UPDATE devices SET pending_token_hash=?,pending_token_expires_at=? WHERE id=? AND revoked_at IS NULL AND reset_requested_at=0 AND token_hash=?",
+                        (sha256_text(token),expires,device_id,sha256_text(self.headers.get("Authorization","")[7:])))
+                    if not cur.rowcount:
+                        self.send_error_json(404,"device_not_found","Active device not found"); return
+                    resolve_active_operations(con, device_id, ts, "expired",
+                                              {"reason": "superseded_token_prepare"},
+                                              types={"device.token.rotate"})
+                    operations.create_operation(con,operation_id=op_record_id,
+                        operation_type="device.token.rotate",subject_kind="device",subject_id=device_id,
+                        actor_kind=actor_kind,actor_id_safe=actor_id_safe,request_digest=request_digest,
+                        state="queued",evidence={"pendingTokenRotation":True,"pendingTokenExpiresAt":expires},
+                        now_ts=ts,expires_at=expires,
+                        retain_until=ts+OPERATION_RETENTION_DAYS*86400)
+        except operations.OperationConflict:
+            self.send_error_json(409,"operation_conflict","operationId was reused with a different request");return
+        if duplicate_op is not None:
+            # A prepared token is a one-time secret that is never stored in
+            # plaintext, so a replay cannot return it. Do not rotate the
+            # pending token as a side effect of the duplicate request.
+            self.send_json(409,{"error":"operation_replay_secret_unavailable",
+                "message":"Token preparation returns a one-time secret; retry with a fresh operationId",
+                "operationId":duplicate_op["operationId"],"duplicate":True,
+                "pendingTokenExpiresAt":duplicate_op["evidence"].get("pendingTokenExpiresAt",0)});return
         audit("device.token.prepare",device_id,"ok",self.ip)
-        self.send_json(201,{"deviceToken":token,"expiresAt":expires})
+        self.send_json(201,{"deviceToken":token,"expiresAt":expires,"operationId":op_record_id})
 
     def commit_device_token(self,device_id:str,token:str) -> None:
         digest=sha256_text(token);ts=now()
-        with open_db() as con:
-            con.execute("BEGIN IMMEDIATE")
-            row=con.execute("SELECT token_hash,token_issued_at,pending_token_hash,pending_token_expires_at,revoked_at,reset_requested_at FROM devices WHERE id=?",(device_id,)).fetchone()
-            if not device_credential_matches(row,digest,allow_pending=True):
-                self.send_error_json(401,"invalid_pending_token","Pending token is invalid or expired"); return
-            if row["revoked_at"] or row["reset_requested_at"]:
-                self.send_error_json(409,"device_reset_pending","Only a reset acknowledgement is allowed"); return
-            if hmac.compare_digest(row["token_hash"],digest):
-                self.send_json(200,{"ok":True,"alreadyCommitted":True,"tokenIssuedAt":row["token_issued_at"]}); return
-            con.execute("UPDATE devices SET token_hash=?,token_issued_at=?,pending_token_hash='',pending_token_expires_at=0 WHERE id=?",(digest,ts,device_id))
+        op_ok,op_id=operation_id_from_request(self)
+        if not op_ok:return
+        request_digest=operations.request_hash({"action":"token.commit","deviceId":device_id})
+        actor_kind,actor_id_safe="device",device_id
+        op_record_id=op_id or operations.new_operation_id()
+        duplicate_op=None
+        try:
+            with open_db() as con:
+                con.execute("BEGIN IMMEDIATE")
+                row=con.execute("SELECT token_hash,token_issued_at,pending_token_hash,pending_token_expires_at,revoked_at,reset_requested_at FROM devices WHERE id=?",(device_id,)).fetchone()
+                if not device_credential_matches(row,digest,allow_pending=True):
+                    self.send_error_json(401,"invalid_pending_token","Pending token is invalid or expired"); return
+                if row["revoked_at"] or row["reset_requested_at"]:
+                    self.send_error_json(409,"device_reset_pending","Only a reset acknowledgement is allowed"); return
+                duplicate_op=operations.validate_operation_replay(con,operation_id=op_id,
+                    operation_type="device.token.rotate",subject_kind="device",subject_id=device_id,
+                    actor_kind=actor_kind,actor_id_safe=actor_id_safe,request_digest=request_digest)
+                if duplicate_op is not None:
+                    issued=duplicate_op["evidence"].get("tokenIssuedAt",row["token_issued_at"])
+                    self.send_json(200,operation_replay_response(duplicate_op,
+                        {"ok":True,"alreadyCommitted":True,"tokenIssuedAt":issued}));return
+                if hmac.compare_digest(row["token_hash"],digest):
+                    # Idempotent duplicate of an already committed token still
+                    # leaves a queryable success receipt and closes every pending
+                    # prepare operation instead of leaking queued rows.
+                    op_record_id=complete_token_rotation_operations(con,device_id,ts,row["token_issued_at"],
+                        op_id,request_digest,actor_kind,actor_id_safe)
+                    self.send_json(200,{"ok":True,"alreadyCommitted":True,"tokenIssuedAt":row["token_issued_at"],
+                        "operationId":op_record_id}); return
+                con.execute("UPDATE devices SET token_hash=?,token_issued_at=?,pending_token_hash='',pending_token_expires_at=0 WHERE id=?",(digest,ts,device_id))
+                op_record_id=complete_token_rotation_operations(con,device_id,ts,ts,
+                    op_id,request_digest,actor_kind,actor_id_safe)
+        except operations.OperationConflict:
+            self.send_error_json(409,"operation_conflict","operationId was reused with a different request");return
         audit("device.token.commit",device_id,"ok",self.ip);signal_stream()
-        self.send_json(200,{"ok":True,"tokenIssuedAt":ts})
+        self.send_json(200,{"ok":True,"tokenIssuedAt":ts,"operationId":op_record_id})
 
     def heartbeat(self,device_id:str,body:dict[str,Any]) -> None:
         ts=now()
@@ -2596,16 +3393,48 @@ class SimHubHandler(BaseHTTPRequestHandler):
         self.send_json(200,{"ok":True})
 
     def purge_latest_location(self,device_id:str) -> None:
-        with open_db() as con:
-            row=con.execute("SELECT id FROM devices WHERE id=?",(device_id,)).fetchone()
-            if not row:
-                self.send_error_json(404,"device_not_found","Device unavailable");return
-            # Commit a revocation fence atomically with deletion. Late offline uploads cannot restore it.
-            con.execute("INSERT INTO location_purge(device_id,purged_at,active_epoch) VALUES(?,?,'') ON CONFLICT(device_id) DO UPDATE SET purged_at=MAX(purged_at,excluded.purged_at),active_epoch=''",(device_id,now()))
-            deleted=con.execute("DELETE FROM events WHERE device_id=? AND kind='device.location'",(device_id,)).rowcount
+        op_ok,op_id=operation_id_from_request(self)
+        if not op_ok:return
+        actor_kind,actor_id_safe=operation_actor(self)
+        ts=now()
+        q=urllib.parse.parse_qs(urllib.parse.urlsplit(getattr(self,"path","")).query)
+        expected_epoch=None
+        if "expectedActiveEpoch" in q:
+            expected_epoch=q["expectedActiveEpoch"][0][:128]
+        request_digest=operations.request_hash({"action":"location.purge","deviceId":device_id,"expectedActiveEpoch":expected_epoch})
+        duplicate_op=None; created_op=None; deleted=0
+        try:
+            with open_db() as con:
+                con.execute("BEGIN IMMEDIATE")
+                duplicate_op=operations.validate_operation_replay(con,operation_id=op_id,
+                    operation_type="privacy.location_purge",subject_kind="device",subject_id=device_id,
+                    actor_kind=actor_kind,actor_id_safe=actor_id_safe,request_digest=request_digest)
+                if duplicate_op is None:
+                    row=con.execute("SELECT active_epoch FROM location_purge WHERE device_id=?",(device_id,)).fetchone()
+                    current_epoch=row["active_epoch"] if row else ""
+                    if expected_epoch is not None and current_epoch!=expected_epoch:
+                        self.send_error_json(409,"location_epoch_conflict","Location consent changed; refresh before purging");return
+                    row=con.execute("SELECT id FROM devices WHERE id=?",(device_id,)).fetchone()
+                    if not row:
+                        self.send_error_json(404,"device_not_found","Device unavailable");return
+                    # Commit a revocation fence atomically with deletion. Late offline uploads cannot restore it.
+                    con.execute("INSERT INTO location_purge(device_id,purged_at,active_epoch) VALUES(?,?,'') ON CONFLICT(device_id) DO UPDATE SET purged_at=MAX(purged_at,excluded.purged_at),active_epoch=''",(device_id,ts))
+                    deleted=con.execute("DELETE FROM events WHERE device_id=? AND kind='device.location'",(device_id,)).rowcount
+                    new_op_id=op_id or operations.new_operation_id()
+                    created_op=operations.create_operation(con,operation_id=new_op_id,
+                        operation_type="privacy.location_purge",subject_kind="device",subject_id=device_id,
+                        actor_kind=actor_kind,actor_id_safe=actor_id_safe,request_digest=request_digest,
+                        state="succeeded",evidence={"purgedAt":ts,"activeEpoch":"","deletedCount":deleted},
+                        now_ts=ts,retain_until=ts+OPERATION_RETENTION_DAYS*86400)
+        except operations.OperationConflict:
+            self.send_error_json(409,"operation_conflict","operationId was reused with a different request");return
+        if duplicate_op is not None:
+            ev=duplicate_op["evidence"]
+            self.send_json(200,operation_replay_response(duplicate_op,
+                {"ok":True,"deleted":ev.get("deletedCount",0)}));return
         audit("location.purge",device_id,"ok",self.ip)
         signal_stream()
-        self.send_json(200,{"ok":True,"deleted":deleted})
+        self.send_json(200,{"ok":True,"deleted":deleted,"operationId":created_op["operationId"]})
 
     def ingest_event(self,device_id:str,body:dict[str,Any]) -> None:
         event_id=str(body.get("eventId","")); kind=str(body.get("kind",""))[:80]; cipher=body.get("ciphertext")
@@ -2630,6 +3459,9 @@ class SimHubHandler(BaseHTTPRequestHandler):
                 if existing:
                     self.send_json(200,event_receipt(event_id,existing["seq"],"duplicate"));return
                 threshold=device["sms_purged_before"]
+                event_fence=con.execute("SELECT purged_before FROM event_purge_fence WHERE id=1").fetchone()
+                if event_fence and occurred<=event_fence["purged_before"]:
+                    self.send_json(200,event_receipt(event_id,0,"suppressed"));return
                 if kind.startswith("sms.") and occurred<=threshold:
                     self.send_json(200,event_receipt(event_id,0,"suppressed"));return
                 if kind=="device.location":
@@ -2688,10 +3520,14 @@ class SimHubHandler(BaseHTTPRequestHandler):
             if (not auth.startswith("Device ") or not device_credential_matches(d,sha256_text(auth[7:]))
                     or d["revoked_at"] or d["reset_requested_at"]):
                 self.send_error_json(409,"device_unavailable","Device lifecycle changed; reconcile before upload");return
+            event_fence=con.execute("SELECT purged_before FROM event_purge_fence WHERE id=1").fetchone()
             for row in prepared:
                 existing=con.execute("SELECT seq FROM events WHERE device_id=? AND id=?",(device_id,row[0])).fetchone()
                 if existing:
                     results.append(event_receipt(row[0],existing["seq"],"duplicate"))
+                    continue
+                if event_fence and row[3]<=event_fence["purged_before"]:
+                    results.append(event_receipt(row[0],0,"suppressed"))
                     continue
                 if row[2].startswith("sms.") and row[3]<=d["sms_purged_before"]:
                     results.append(event_receipt(row[0],0,"suppressed"))
@@ -2791,6 +3627,14 @@ class SimHubHandler(BaseHTTPRequestHandler):
                             (version,str(state.get("androidVersion") or "")[:40],device_id))
             row=con.execute("SELECT pending_key_id,pending_wrapped_key_json FROM devices WHERE id=?",(device_id,)).fetchone()
             if row and active_key and row["pending_key_id"]==active_key:
+                try:
+                    pending_ops=con.execute("SELECT id FROM operations WHERE type='node_key.rotate' AND subject_kind='device' AND subject_id=? AND state IN ('queued','dispatched','submitted') ORDER BY updated_at DESC LIMIT 1",(device_id,)).fetchall()
+                    for pending_op in pending_ops:
+                        operations.transition_operation(con,pending_op["id"],state="succeeded",
+                            evidence={"keyId":active_key},now_ts=ts,
+                            retain_until=ts+OPERATION_RETENTION_DAYS*86400)
+                except (sqlite3.OperationalError,KeyError):
+                    pass
                 current=con.execute("SELECT key_id,wrapped_key_json FROM devices WHERE id=?",(device_id,)).fetchone()
                 if current and current["key_id"] and current["key_id"]!=active_key and validate_cipher(safe_json_loads(current["wrapped_key_json"],{})):
                     con.execute("INSERT OR IGNORE INTO device_key_history(device_id,key_id,wrapped_key_json,archived_at) VALUES(?,?,?,?)",
@@ -2856,6 +3700,10 @@ class SimHubHandler(BaseHTTPRequestHandler):
         if not validate_cipher(cipher):
             self.send_error_json(400,"invalid_ciphertext","Valid AES-GCM ciphertext envelope required"); return
         cid=str(body.get("commandId") or uuid.uuid4()); idem=str(body.get("idempotencyKey") or cid)
+        op_ok,requested_op=operation_id_from_request(self, body)
+        if not op_ok:return
+        if requested_op and requested_op!=cid:
+            self.send_error_json(409,"operation_conflict","operationId must equal commandId for command-backed operations");return
         if len(cid)>160 or len(idem)>160:
             self.send_error_json(400,"invalid_id","Command IDs too long"); return
         ts=now()
@@ -2871,6 +3719,24 @@ class SimHubHandler(BaseHTTPRequestHandler):
             d=con.execute("SELECT id,revoked_at,reset_requested_at FROM devices WHERE id=?",(device_id,)).fetchone()
             if not d or d["revoked_at"] or d["reset_requested_at"]:
                 self.send_error_json(404,"device_not_found","Active device not found"); return
+            if ctype=="ota.install":
+                state_row=con.execute("SELECT d.app_version,s.state_json FROM devices d LEFT JOIN device_state s ON s.device_id=d.id WHERE d.id=?",(device_id,)).fetchone()
+                ota_state=safe_json_loads(state_row["state_json"],{}) if state_row and state_row["state_json"] else {}
+                if not state_row or not remote_ota_capable(state_row["app_version"],ota_state):
+                    self.send_error_json(409,"ota_not_enabled","Device has not reported Android 16+ eligibility and local remote OTA consent"); return
+                existing_identity=con.execute("SELECT 1 FROM commands WHERE device_id=? AND (id=? OR idempotency_key=?)",(device_id,cid,idem)).fetchone() or con.execute("SELECT 1 FROM command_tombstones WHERE device_id=? AND (id=? OR idempotency_key=?)",(device_id,cid,idem)).fetchone()
+                if not existing_identity:
+                    active=con.execute("SELECT id FROM commands WHERE device_id=? AND type='ota.install' AND state IN ('queued','dispatched','submitted') ORDER BY seq DESC LIMIT 1",(device_id,)).fetchone()
+                    if active:
+                        self.send_error_json(409,"ota_install_active","An OTA install command is already active"); return
+            if ctype=="ota.cancel":
+                existing_identity=con.execute("SELECT 1 FROM commands WHERE device_id=? AND (id=? OR idempotency_key=?)",(device_id,cid,idem)).fetchone() or con.execute("SELECT 1 FROM command_tombstones WHERE device_id=? AND (id=? OR idempotency_key=?)",(device_id,cid,idem)).fetchone()
+                if not existing_identity:
+                    active=con.execute("SELECT id FROM commands WHERE device_id=? AND type='ota.install' AND state IN ('queued','dispatched','submitted') ORDER BY seq DESC LIMIT 1",(device_id,)).fetchone()
+                    if not active:
+                        self.send_error_json(409,"no_active_ota","No active OTA install to cancel"); return
+            if con.execute("SELECT 1 FROM operations WHERE id=?",(cid,)).fetchone():
+                self.send_error_json(409,"operation_conflict","command identity conflicts with an operationId");return
             erased=con.execute("""SELECT id,device_id,command_seq,state,purged_at
                 FROM command_tombstones WHERE id=? OR (device_id=? AND idempotency_key=?)""",
                 (cid,device_id,idem)).fetchall()
@@ -2992,6 +3858,8 @@ class SimHubHandler(BaseHTTPRequestHandler):
                         (state,stamp,json.dumps(result,separators=(",",":")),command_id,device_id,current)).rowcount
                 if updated!=1:
                     raise RuntimeError("Command acknowledgement was not persisted")
+                sync_node_key_operation(con, command_id, state, stamp,
+                                        str(result.get("reason") or ""))
                 receipt={"ok":True,"currentState":state,"ackAt":stamp}
             if purged:receipt["purged"]=True
         if updated:signal_stream()
@@ -3097,11 +3965,31 @@ class SimHubHandler(BaseHTTPRequestHandler):
 
     def get_ota(self) -> None:
         try:
-            # Explicit local OTA metadata remains a supported self-hosted override.
+            # Explicit local OTA metadata remains a supported self-hosted override,
+            # but it must satisfy the same channel/package/digest contract.
             if OTA_FILE.exists():
                 data=json.loads(OTA_FILE.read_text("utf-8"))
                 if not isinstance(data,dict): raise ValueError("Invalid OTA metadata")
-                self.send_json(200,{"available":True,**data});return
+                allowed={"versionName","versionCode","url","sha256","notes","packageName"}
+                required={"versionName","versionCode","url","sha256","packageName"}
+                if not required.issubset(data): raise ValueError("Incomplete OTA metadata")
+                name=str(data.get("versionName","")); code=data.get("versionCode")
+                url=str(data.get("url","")); raw_checksum=str(data.get("sha256",""))
+                notes=data.get("notes","")
+                if not isinstance(notes,str) or len(notes)>1000: raise ValueError("Invalid OTA notes")
+                expected_package="com.blackkcold.simhub.dev" if RELEASE_CHANNEL=="dev" else "com.blackkcold.simhub"
+                if data.get("packageName")!=expected_package:
+                    raise ValueError("OTA package does not match release channel")
+                if (not update_bridge.CHANNEL_VERSION.fullmatch(name)
+                        or type(code) is not int or code<=0
+                        or not url.startswith("https://")
+                        or not re.fullmatch(r"[0-9a-fA-F]{64}",raw_checksum)):
+                    raise ValueError("Invalid OTA metadata")
+                # Extra legacy metadata fields are ignored rather than returned;
+                # only the validated allowlist crosses the API boundary.
+                safe={k:data[k] for k in allowed if k in data}
+                safe["sha256"]=raw_checksum.lower()
+                self.send_json(200,{"available":True,**safe});return
             self.send_json(200,update_bridge.android_ota())
         except Exception as error:
             logging.warning("OTA lookup failed: %s",type(error).__name__)

@@ -147,3 +147,48 @@ budget. Argon2 work has a separate nonblocking semaphore configured by
 `SIMHUB_MAX_KDF_CONCURRENCY` (default 2, range 1–8); capacity exhaustion returns
 HTTP 429 `authentication_busy`. Operators increasing concurrency must budget for
 the configured 64 MiB memory cost per password operation.
+
+
+## Operation journal (v1, issue #120 R4)
+
+The Relay publishes a metadata-only operation journal for non-command mutations
+(`GET /api/v1/operations/{operationId}` and bounded
+`GET /api/v1/operations?subject_kind=&subject_id=&type=&state=&limit=`).
+Command-backed SMS/OTA operations remain authoritative in `commands` and
+`command_tombstones`; their `operationId` equals `commandId` and they are
+projected through the shared `v:1` state/outcome/evidence contract.
+
+Canonical states: `queued|dispatched|submitted|sent|delivered|succeeded|failed|rejected|expired|outcome_unknown`.
+`outcome` is derived: queued..sent=pending, delivered/succeeded=success,
+failed/rejected/expired=failure, outcome_unknown=unknown. Client-only values
+(`prepared`, `acceptance_unknown`, `awaiting_receipt`, `expired_unconfirmed`,
+`claimed`, `indeterminate`) never serialize as canonical Relay state.
+
+Operation-journaled admin/device mutations (device lifecycle/rename/node-key/token
+rotation, privacy purges, shared-pool actions and server update apply/ignore)
+accept optional `X-SimHub-Operation-Id` (or `operationId` in JSON bodies where
+present). Replaying the same operation ID with the same actor, subject and
+canonical request hash returns the stored operation result without repeating side
+effects; reusing an ID with a different payload or scope returns `409
+operation_conflict`. Empty-body DELETE requests remain valid and carry the header
+only. Admin password/session revocation, controller pairing/revocation and Vault
+settings/rewrap use their existing revision, one-time-token and
+session-invalidation gates and are not operation-journaled. All reads/replays
+require current admin/controller authentication and permissions; expired
+step-up, revoked controllers, reset-pending devices and deleted-credential
+tombstones fail closed.
+
+Evidence is strictly allowlisted metadata (opaque IDs, counts, epochs,
+lifecycle status, timestamps, safe reason codes) bounded by size and length.
+SMS content, phone numbers, OTPs, ciphertext, tokens, passwords, keys and
+provider credentials are rejected or excluded. Operation rows have no device
+foreign-key cascade: a force-delete operation receipt remains queryable until
+its bounded retention window so a lost response can be reconciled; it carries
+no SMS content or credentials. Maintenance prunes terminal operations after
+`retainUntil`. Existing command retention/404 semantics remain unchanged:
+absence after retention or deletion is not proof that an operation never ran.
+
+Schema version 14 adds the additive `operations` table and global event-purge
+fence. Upgrading a schema-13 Relay database is a supervised migration
+(backup/verify, stop, run the matching schema-14 Relay, check `/readyz`);
+the rootless updater intentionally refuses unattended schema mismatches.

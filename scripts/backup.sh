@@ -12,12 +12,15 @@ mkdir -p -m 700 -- "$OUT_DIR"
 exec 9> .simhub-backup.lock
 chmod 600 .simhub-backup.lock
 flock -n 9 || { echo "Another backup is running for this deployment" >&2; exit 1; }
-LOCAL="$(mktemp "$OUT_DIR/simhub-${STAMP}-XXXXXXXX.db")"
-REMOTE="/data/$(basename "$LOCAL")"
+TMP_DIR="$(mktemp -d "$OUT_DIR/simhub-${STAMP}-XXXXXXXX")"
+LOCAL="$TMP_DIR/snapshot.db"
+FINAL="$OUT_DIR/$(basename "$TMP_DIR").db"
+REMOTE="/data/$(basename "$FINAL")"
 COMPLETE=0
 cleanup() {
   docker compose exec -T simhub rm -f "$REMOTE" >/dev/null 2>&1 || true
-  if [[ "$COMPLETE" != 1 ]]; then rm -f -- "$LOCAL" "$LOCAL.sha256"; fi
+  if [[ "$COMPLETE" != 1 ]]; then rm -f -- "$LOCAL" "$LOCAL.sha256" "$FINAL" "$FINAL.sha256"; fi
+  rm -rf -- "$TMP_DIR"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -37,6 +40,9 @@ PY
 
 docker compose cp "simhub:${REMOTE}" "$LOCAL"
 chmod 600 "$LOCAL"
+docker compose exec -T simhub rm -f "$REMOTE"
+mv -- "$LOCAL" "$FINAL"
+LOCAL="$FINAL"
 python3 - "$LOCAL" <<'PY'
 import pathlib,sys
 sys.path.insert(0,"scripts")
@@ -45,7 +51,6 @@ path=pathlib.Path(sys.argv[1])
 verify_database(path)
 write_checksum(path)
 PY
-docker compose exec -T simhub rm -f "$REMOTE"
 COMPLETE=1
 printf 'Backup written to %s\n' "$LOCAL"
 printf 'Rehearse restore: python3 scripts/verify_backup.py %q --restore-check\n' "$LOCAL"

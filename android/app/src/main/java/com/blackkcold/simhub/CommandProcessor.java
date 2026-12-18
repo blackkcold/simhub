@@ -4,6 +4,7 @@ import android.content.Context;
 import android.app.role.RoleManager;
 import org.json.JSONArray;
 import org.json.JSONObject;
+import java.util.Arrays;
 
 public final class CommandProcessor {
     private final Context c;private final ApiClient api;private final LocalStore store;
@@ -11,7 +12,15 @@ public final class CommandProcessor {
     public void process(JSONArray arr){if(arr==null)return;for(int i=0;i<arr.length();i++){try{one(arr.getJSONObject(i));}catch(Exception error){AppLogger.e(c,"Command","Remote command processing failed",error);}}}
     private void ack(String id,String state,JSONObject result){store.finishCommandAndQueueAck(id,state,result==null?new JSONObject():result);AppLogger.i(c,"Command","Command acknowledged state="+state);}
     private void one(JSONObject env)throws Exception{
-        String id=env.getString("commandId"),type=env.getString("type"),idem=env.optString("idempotencyKey",id);AppLogger.i(c,"Command","Processing remote command type="+type);
+        String id=env.getString("commandId"),type=env.getString("type"),idem=env.optString("idempotencyKey",id);
+        // Claim/decrypt/dispatch for SMS and key rotation share one process-wide
+        // side-effect mutex so a rotation cannot interleave with an in-flight SMS.
+        if("sms.send".equals(type)||"node.rotate_key".equals(type)){
+            synchronized(NodeSideEffectLock.LOCK){oneSerialized(env,id,type,idem);}
+        }else oneSerialized(env,id,type,idem);
+    }
+    private void oneSerialized(JSONObject env,String id,String type,String idem)throws Exception{
+        AppLogger.i(c,"Command","Processing remote command type="+type);
         long created=env.optLong("createdAt",0),exp=env.optLong("expiresAt",0),now=System.currentTimeMillis()/1000;
         if(exp>0&&exp<now){if(store.claimCommand(id,type))ack(id,"expired",new JSONObject());else{String state=store.commandState(id);if(state!=null&&!"claimed".equals(state))store.queueCommandAck(id,state,new JSONObject().put("duplicate",true));}return;}
         if(!store.claimCommand(id,type)){String state=store.commandState(id);if(state!=null&&!"claimed".equals(state))store.queueCommandAck(id,state,new JSONObject().put("duplicate",true));return;}
@@ -71,7 +80,26 @@ public final class CommandProcessor {
                 case "ota.cancel" -> {if(!RemoteOta.cancel(c)){ack(id,"rejected",new JSONObject().put("reason","ota_cannot_cancel_after_install_commit"));return;}ack(id,"succeeded",new JSONObject());}
                 case "ota.install" -> {JSONObject accepted=RemoteOta.request(c,id,p.optString("targetVersion","latest"));ack(id,"submitted",accepted);}
                 case "ota.check" -> {JSONObject ota=api.ota();EventQueue.diagnostics(c,new JSONObject().put("ota",ota));result.put("checked",true);ack(id,"succeeded",result);}
-                case "node.rotate_key" -> {if(store.pendingSmsCount()>0){ack(id,"failed",new JSONObject().put("reason","pending_sms"));return;}String keyId=p.getString("keyId");byte[] nodeKey=CryptoBox.ub64(p.getString("nodeKey"));if(nodeKey.length!=32||!CryptoBox.keyId(nodeKey).equals(keyId)){ack(id,"rejected",new JSONObject().put("reason","invalid_node_key"));return;}new AgentConfig(c).rotateNodeKey(keyId,nodeKey);ack(id,"succeeded",new JSONObject().put("rotated",true).put("keyId",keyId));}
+                case "node.rotate_key" -> {
+                    String keyId=p.getString("keyId");
+                    byte[] nodeKey=CryptoBox.ub64(p.getString("nodeKey"));
+                    try{
+                        if(nodeKey.length!=32||!CryptoBox.keyId(nodeKey).equals(keyId)){ack(id,"rejected",new JSONObject().put("reason","invalid_node_key"));return;}
+                        if(store.pendingSmsCount()>0||store.hasInFlightSmsSend()){ack(id,"failed",new JSONObject().put("reason","pending_sms"));return;}
+                        AgentConfig cfg=new AgentConfig(c);
+                        String previousKeyId=cfg.nodeKeyId();
+                        // Metadata-only operation evidence is durable before the key side effect.
+                        store.recordNodeKeyRotationPrepared(id,keyId,previousKeyId);
+                        try{
+                            cfg.rotateNodeKey(keyId,nodeKey);
+                            store.recordNodeKeyRotationResult(id,"applied","succeeded","");
+                            ack(id,"succeeded",new JSONObject().put("rotated",true).put("keyId",keyId));
+                        }catch(Exception rotateError){
+                            store.recordNodeKeyRotationResult(id,"failed","failed",rotateError.getClass().getSimpleName());
+                            throw rotateError;
+                        }
+                    }finally{Arrays.fill(nodeKey,(byte)0);}
+                }
                 default -> throw new SecurityException("Unsupported command");
             }
         }catch(Exception e){AppLogger.e(c,"Command","Command failed type="+type,e);ack(id,"failed",new JSONObject().put("reason",e.getClass().getSimpleName()));}

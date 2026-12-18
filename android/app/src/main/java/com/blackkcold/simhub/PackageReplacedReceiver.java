@@ -17,6 +17,8 @@ public final class PackageReplacedReceiver extends BroadcastReceiver {
 
     private static void recoverAfterOwnPackageReplacement(Context context) {
         RemoteOta.reconcileInstalledVersion(context);
+        AppUpdater.reconcileLocalUpdate(context);
+        EnrollmentManager.resumePendingReset(context);
         DeviceMetadataSync.requestFull(context);
         SyncJobService.schedule(context);
         SyncJobService.scheduleNow(context);

@@ -112,23 +112,41 @@ public final class AppUpdater {
             prefs(c).edit().putLong("lastCheck",System.currentTimeMillis()).apply();
             int code=info.optInt("versionCode",0);
             if(!info.optBoolean("available")||code<=installedVersion(c)||code==ignored(c))return;
-            if(prefs(c).getBoolean("autoDownload",false))
-                downloadInternal(c,info,msg->AppLogger.i(c,"AppUpdater",msg),null);
+            if(prefs(c).getBoolean("autoDownload",false)){
+                String localOperation=null;
+                try{localOperation=LocalUpdateJournal.begin(c,info);}
+                catch(IllegalStateException busy){return;}
+                downloadInternal(c,info,msg->AppLogger.i(c,"AppUpdater",msg),null,localOperation);
+            }
         }catch(Exception error){
             AppLogger.e(c,"AppUpdater","Background update check unavailable",error);
         }
     }
     public static void downloadAndInstall(Context context,JSONObject metadata,Progress callback){
         Context app=context.getApplicationContext();
-        IO.execute(()->downloadInternal(context,metadata,callback,null));
+        IO.execute(()->{
+            String localOperation;
+            try{localOperation=LocalUpdateJournal.begin(app,metadata);}
+            catch(Exception error){
+                MAIN.post(()->{if(callback!=null)callback.onProgress("更新失败："+error.getMessage());});
+                return;
+            }
+            downloadInternal(context,metadata,callback,null,localOperation);
+        });
     }
     public static void downloadRemote(Context c,JSONObject metadata,String operation){
-        IO.execute(()->downloadInternal(c,metadata,message->AppLogger.i(c,"RemoteOTA",message),operation));
+        IO.execute(()->downloadInternal(c,metadata,message->AppLogger.i(c,"RemoteOTA",message),operation,null));
     }
-    private static void downloadInternal(Context context,JSONObject metadata,Progress callback,String operation){
-        if((BuildConfig.P2P_PREVIEW||BuildConfig.STORE_CHANNEL)){MAIN.post(()->callback.onProgress("P2P preview updater disabled"));return;}
+    /** Reconcile a local AppUpdater journal after restart/package replacement. */
+    public static void reconcileLocalUpdate(Context c){
+        try{LocalUpdateJournal.reconcile(c.getApplicationContext());}
+        catch(Exception error){AppLogger.e(c,"AppUpdater","Local update journal reconciliation deferred",error);}
+    }
+    private static void downloadInternal(Context context,JSONObject metadata,Progress callback,String operation,String localOperation){
+        if((BuildConfig.P2P_PREVIEW||BuildConfig.STORE_CHANNEL)){MAIN.post(()->{if(callback!=null)callback.onProgress("P2P preview updater disabled");});return;}
         Context app=context.getApplicationContext();
         boolean remote=operation!=null;
+        boolean local=localOperation!=null;
             File file=null;
             try{
                 int code=metadata.getInt("versionCode");
@@ -141,9 +159,11 @@ public final class AppUpdater {
                    !url.startsWith(expectedPrefix) || !url.endsWith(".apk") ||
                    !sha.matches("[a-f0-9]{64}"))throw new SecurityException("Untrusted update metadata");
                 if(remote)RemoteOta.stage(app,operation,"downloading");
+                else if(local)LocalUpdateJournal.stage(app,localOperation,"downloading");
                 if(!pmCanInstall(app)){
                     if(remote){RemoteOta.fail(app,operation,"install_sources_permission_required");return;}
-                    MAIN.post(()->callback.onProgress("需要授权此应用安装更新，请在系统设置中允许后重试"));
+                    if(local)LocalUpdateJournal.fail(app,localOperation,"install_sources_permission_required");
+                    MAIN.post(()->{if(callback!=null)callback.onProgress("需要授权此应用安装更新，请在系统设置中允许后重试");});
                     MAIN.post(()->{
                         Intent grant=new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                             Uri.parse("package:"+app.getPackageName()));
@@ -151,7 +171,7 @@ public final class AppUpdater {
                     });
                     return;
                 }
-                MAIN.post(()->callback.onProgress("正在下载 APK…"));
+                MAIN.post(()->{if(callback!=null)callback.onProgress("正在下载 APK…");});
                 file=File.createTempFile("simhub-update-",".apk",app.getCacheDir());
                 HttpURLConnection conn=(HttpURLConnection)new URL(url).openConnection();
                 conn.setConnectTimeout(12000);conn.setReadTimeout(25000);
@@ -163,6 +183,7 @@ public final class AppUpdater {
                     int n;
                     while((n=in.read(bytes))!=-1){
                         if(remote&&RemoteOta.cancelRequested(app,operation))throw new java.io.IOException("remote_ota_cancelled");
+                        if(local&&!LocalUpdateJournal.owns(app,localOperation))throw new java.io.IOException("local_update_inactive");
                         size+=n;
                         if(size>MAX_APK)throw new SecurityException("APK too large");
                         md.update(bytes,0,n);out.write(bytes,0,n);
@@ -170,18 +191,22 @@ public final class AppUpdater {
                 }finally{conn.disconnect();}
                 if(size<10000 || !sha.equals(hex(md.digest())))
                     throw new SecurityException("APK SHA-256 mismatch");
-                MAIN.post(()->callback.onProgress("下载完成，正在验证安装包…"));
+                MAIN.post(()->{if(callback!=null)callback.onProgress("下载完成，正在验证安装包…");});
                 verifyApk(app,file,metadata);
                 if(remote&&RemoteOta.cancelRequested(app,operation))throw new java.io.IOException("remote_ota_cancelled");
                 if(remote)RemoteOta.stage(app,operation,"verified");
-                MAIN.post(()->callback.onProgress("安装已提交至 Android 系统"));
+                else if(local)LocalUpdateJournal.stage(app,localOperation,"verified");
+                MAIN.post(()->{if(callback!=null)callback.onProgress("安装已提交至 Android 系统");});
                 if(remote&&RemoteOta.cancelRequested(app,operation))throw new java.io.IOException("remote_ota_cancelled");
                 if(remote)RemoteOta.stage(app,operation,"installing");
-                install(app,file,operation);
+                else if(local)LocalUpdateJournal.stage(app,localOperation,"installing");
+                install(app,file,operation,localOperation);
             }catch(Exception error){
                 if(remote)RemoteOta.fail(app,operation,RemoteOta.cancelRequested(app,operation)?"update_cancelled":
                     (error instanceof SecurityException?"update_security_check_failed":"update_download_or_install_failed"));
-                MAIN.post(()->callback.onProgress("更新失败："+error.getMessage()));
+                else if(local)LocalUpdateJournal.fail(app,localOperation,
+                    error instanceof SecurityException?"update_security_check_failed":"update_download_or_install_failed");
+                MAIN.post(()->{if(callback!=null)callback.onProgress("更新失败："+error.getMessage());});
             }finally{
                 // Session has already copied the APK into PackageInstaller staging.
                 if(file!=null)file.delete();
@@ -190,8 +215,9 @@ public final class AppUpdater {
     static boolean pmCanInstall(Context c){
         return Build.VERSION.SDK_INT<26 || c.getPackageManager().canRequestPackageInstalls();
     }
-    private static void install(Context c,File file,String operation)throws Exception{
+    private static void install(Context c,File file,String operation,String localOperation)throws Exception{
         boolean remote=operation!=null;
+        boolean local=localOperation!=null;
         PackageInstaller installer=c.getPackageManager().getPackageInstaller();
         PackageInstaller.SessionParams p=new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
         p.setAppPackageName(c.getPackageName());
@@ -202,6 +228,7 @@ public final class AppUpdater {
         boolean committed=false;
         try(PackageInstaller.Session session=installer.openSession(id)){
             if(remote)RemoteOta.installSession(c,operation,id);
+            else if(local)LocalUpdateJournal.setSession(c,localOperation,id);
             try(InputStream input=new java.io.FileInputStream(file);
                 java.io.OutputStream output=session.openWrite("simhub-update.apk",0,file.length())){
                 byte[] buf=new byte[65536];int n;
@@ -212,6 +239,7 @@ public final class AppUpdater {
             callback.setAction("com.blackkcold.simhub.UPDATE_STATUS");
             callback.putExtra("sessionId",id);
             callback.putExtra("remoteOta",remote);
+            if(local)callback.putExtra("localOperation",localOperation);
             PendingIntent pending=PendingIntent.getBroadcast(c,id,callback,
                 PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_MUTABLE);
             session.commit(pending.getIntentSender());

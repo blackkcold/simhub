@@ -12,6 +12,10 @@
 - Harden static asset selection and request logging, eliminate pathological OTP-redaction backtracking, and run full-scope CodeQL checks on pull requests as well as merged release commits.
 - Dev only: preserve independently authorized peer routes in encrypted send journals, reconcile authenticated cached receipts, and keep uncertain results without automatically repeating SMS.
 - Dev only: add fair RelayLite source scheduling, recipient-scoped negative receipts, bounded encrypted SQLite response caches and pair-generation/revocation fences; protected mutation identities survive payload eviction.
+- Unified operation recovery (schema 14): add a shared v1 operation state/outcome/evidence contract, additive `operations` table and global event-purge fence with rollback trigger, exact-ID replay/`409 operation_conflict`, bounded metadata-only retention, and supervised schema-13 to schema-14 migration.
+- Add Web and Android operation journals with exact-ID reconciliation, explicit confirmation-gated local close for unknown outcomes, durable OTA/token/node-key/reset recovery journals, and synchronized lifecycle/ACK transitions that never resurrect purged SMS content or credentials.
+- Harden shared-pool replay epoch/approval evidence and lifecycle resolution, require strict channel-matching `packageName` plus 64-hex `sha256` for local OTA metadata, and document the migration for existing self-hosted metadata files.
+- Add isolated local lab CLI `scripts/simhub_lab.py` covering Relay, Playwright UI, Android API29/30/35 emulators, P2P sandbox and real coturn verification; real-device acceptance remains a separate gate because it was explicitly waived for this Dev prerelease.
 - Stable continues to exclude experimental P2P/WebRTC. Dev retains separate package, signing-workflow and release-channel identities; Dev transport changes are documented in its channel notes.
 - Existing Global Vault and Node Keys are preserved. New Relay tables are additive; back up before upgrading. Emulator and synthetic tests do not establish physical-carrier delivery, OEM background behavior or hardware-authenticated Vault decryption.
 

@@ -77,7 +77,8 @@ export class IntentJournal{
   async archive(id){
     return this.exclusive('intent:'+id,async()=>{
       const item=await this.read('intent:'+id);if(!item)return;
-      if(!known(item.phase)||['queued','dispatched','submitted','outcome_unknown'].includes(item.state))
+      const terminal=known(item.phase)&&['sent','delivered','succeeded','failed','rejected','expired'].includes(item.state);
+      if(!terminal&&item.state!=='expired_unconfirmed')
         throw Error('Resolve this send before removing its local record');
       this.storage.removeItem(this.prefix+'intent:'+id);
     });

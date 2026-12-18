@@ -11,7 +11,7 @@ import {chromium} from "playwright";
 const tmp=await mkdtemp(join(tmpdir(),"simhub-ui-"));
 await mkdir("ui-snapshots",{recursive:true});
 const port=18983,root=process.cwd();
-const server=spawn("python3",["server/simhub_server.py"],{
+const server=spawn(process.env.SIMHUB_PYTHON||"python3",["server/simhub_server.py"],{
   cwd:root,env:{...process.env,SIMHUB_ADMIN_TOKEN:"A".repeat(48),
     SIMHUB_REQUIRE_TOTP:"false",SIMHUB_BIND:"127.0.0.1",
     SIMHUB_PORT:String(port),SIMHUB_DB:join(tmp,"test.db"),
@@ -330,6 +330,42 @@ try {
   assert.equal(await p.locator("#controllerCopyLink").isDisabled(),true,
     "HTTP local test host cannot generate management QR");
   await p.locator("#controllerConnectClose").click();
+  // Unified operation center: existing Send center dialog projects recovery evidence,
+  // preserves exact operation IDs, escapes content and filters without another screen.
+  const syntheticOperations = [
+    {operationId:"op-ui-purge-<123456>",type:"privacy.sms_purge",subject:{kind:"device",id:"device-ui-demo"},
+      state:"succeeded",outcome:"success",evidence:{deletedCount:4,smsEpochAfter:2,purged:true},createdAt:1,updatedAt:3},
+    {operationId:"op-ui-unknown-123456",type:"ota.install",subject:{kind:"device",id:"device-ui-demo"},
+      state:"outcome_unknown",outcome:"unknown",evidence:{otaStage:"verification_pending"},createdAt:1,updatedAt:4},
+  ];
+  await p.route("**/api/v1/operations?*", route => route.fulfill({status:200,contentType:"application/json",body:JSON.stringify({operations:syntheticOperations})}));
+  await p.locator('.nav[data-view="inbox"]').click();
+  await p.locator("#openSendCenter").click();
+  assert.equal(await p.locator("#sendCenterDialog").evaluate(el=>el.open),true,"Operation center must reuse Send center dialog");
+  await p.locator("#operationJournalList .operation-row").first().waitFor({state:"visible",timeout:8000});
+  assert.equal(await p.locator("#operationJournalList .operation-row").count(),2,"Both server operations must render");
+  assert.match(await p.locator("#operationJournalList").textContent(),/Purge SMS|清除短信/);
+  assert.match(await p.locator("#operationJournalList").textContent(),/Outcome unknown|结果未知/);
+  assert.ok(await p.locator("#operationJournalList").evaluate(el=>el.innerHTML.includes("&lt;123456&gt;")&&!el.innerHTML.includes("<123456>")),
+    "Operation IDs must be escaped in the UI");
+  const operationLayout=await p.locator("#sendCenterDialog").evaluate(dialog=>{
+    const rect=dialog.getBoundingClientRect(),rows=[...dialog.querySelectorAll(".operation-row")];
+    return {width:rect.width,right:rect.right,docWidth:document.documentElement.scrollWidth,rows:rows.length,
+      overflow:rows.some(row=>row.getBoundingClientRect().right>rect.right+2)};
+  });
+  assert.equal(operationLayout.rows,2);
+  assert.ok(operationLayout.right<=1122&&!operationLayout.overflow,"Operation rows must fit the dialog");
+  await p.locator("#operationStateFilter").selectOption("outcome_unknown");
+  await p.waitForFunction(()=>document.querySelectorAll("#operationJournalList .operation-row").length===1);
+  assert.equal(await p.locator("#operationJournalList .operation-row").count(),1,"State filter must narrow results");
+  await p.locator("#operationSearch").fill("ota");
+  await p.waitForFunction(()=>document.querySelectorAll("#operationJournalList .operation-row").length===1);
+  await p.locator("#operationStateFilter").selectOption("all");
+  await p.locator("#operationSearch").fill("");
+  await p.waitForFunction(()=>document.querySelectorAll("#operationJournalList .operation-row").length===2);
+  await p.locator("#closeSendCenter").click();
+  await p.unroute("**/api/v1/operations?*");
+  await p.locator('.nav[data-view="devices"]').click();
 
   await p.locator("#addDeviceBtn").click();
   assert.equal(await p.locator("#enrollDialog").evaluate(el=>el.open),true,"Device wizard must open on Devices");

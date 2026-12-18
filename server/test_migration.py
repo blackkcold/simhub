@@ -50,7 +50,8 @@ class MigrationTest(unittest.TestCase):
             finally:
                 srv.DB_PATH=old
             with sqlite3.connect(db) as con:
-                self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0],13)
+                self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0],14)
+                self.assertIsNotNone(con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='operations'").fetchone())
                 self.assertIn("controller_id",{r[1] for r in con.execute("PRAGMA table_info(admin_sessions)")})
                 self.assertIsNotNone(con.execute("SELECT name FROM sqlite_master WHERE name='controllers'").fetchone())
                 self.assertEqual(con.execute("SELECT COUNT(*) FROM events").fetchone()[0],1)

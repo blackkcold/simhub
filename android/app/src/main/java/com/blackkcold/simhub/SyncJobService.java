@@ -40,6 +40,8 @@ public final class SyncJobService extends JobService {
             scheduler.schedule(j);
         }catch(Exception e){AppLogger.e(c,"SyncJob","Immediate scheduling failed",e);}
     }
+    /** True while a sync job or its backup update check is running on any thread. */
+    public static boolean isRunning(){return !RUNNING.isEmpty()||ACTIVE_JOB.get()!=null;}
     public static synchronized void scheduleAfter(Context c,long delayMillis){
         try{
             long delay=Math.max(1000,Math.min(delayMillis,15L*60*1000));

@@ -22,20 +22,37 @@ object PeerHubGateway {
                 "simhub-status-v1|$peerId|$id".toByteArray(Charsets.UTF_8)).toString()
             val status=request(c,peerId,queryId,JSONObject()
                 .put("action","command.status").put("commandId",id))
-            val resolved=status.optString("commandId")==id &&
-                status.optString("state") in listOf("submitted","sent","succeeded","failed","rejected","expired","delivered") &&
+            val mergedStatus=mergeLocalReceipt(store,peerId,id,status)
+            val mergedResolved=mergedStatus.optString("commandId")==id &&
+                mergedStatus.optString("state") in listOf("submitted","sent","succeeded","failed","rejected","expired","delivered") &&
                 !status.optBoolean("relayAccepted") && !status.optBoolean("relayRejected")
-            if(!resolved)return JSONObject().put("state","indeterminate")
+            if(!mergedResolved)return JSONObject().put("state","indeterminate")
                 .put("reason","expired_dispatch_unconfirmed")
-                .put("statusQuery",status.optString("state","unknown"))
+                .put("statusQuery",mergedStatus.optString("state","unknown"))
             store.clearOutbound(peerId,id)
-            return status
+            return mergedStatus
         }
         val payload=prepared.getJSONObject("request")
         for(field in listOf("action","to","body","channelId","channelRevision"))if(payload.optString(field)!=draft.optString(field))throw SecurityException("peer_request_id_reused")
         val result=request(c,peerId,id,payload)
-        if(result.optString("state") in listOf("submitted","succeeded","failed","expired","delivered"))store.clearOutbound(peerId,id)
-        return result
+        val merged=mergeLocalReceipt(store,peerId,id,result)
+        if(merged.optString("state") in listOf("submitted","sent","succeeded","failed","rejected","expired","delivered"))store.clearOutbound(peerId,id)
+        return merged
+    }
+    private fun mergeLocalReceipt(store:PeerStore,peerId:String,id:String,result:JSONObject):JSONObject {
+        val merged=try{store.reconcileReceipt(peerId,id)}catch(_:Exception){null}?:return result
+        val current=result.optString("state")
+        val next=merged.optString("state")
+        if(!OperationContract.isCanonical(next))return result
+        val advance=if(OperationContract.isCanonical(current)){
+            OperationContract.transitionDisposition(current,next)=="accepted"
+        }else true
+        if(!advance)return if(current==next)JSONObject(result.toString()).put("receiptState",next) else result
+        val out=JSONObject(result.toString())
+        out.put("state",next).put("receiptState",next)
+        if(merged.has("reason"))out.put("reason",merged.optString("reason"))
+        if(merged.has("commandId"))out.put("commandId",merged.optString("commandId"))
+        return out
     }
     fun request(c:Context,peerId:String,id:String,request:JSONObject,preferRelay:Boolean=true,allowOffline:Boolean=true):JSONObject {
         val store=PeerStore.get(c);val p=store.peer(peerId);val coordinator=ConnectionCoordinator(store)

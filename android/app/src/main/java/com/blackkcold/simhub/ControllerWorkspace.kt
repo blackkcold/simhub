@@ -144,10 +144,13 @@ fun ControllerWorkspace(visible:Boolean,revision:Int,onScan:()->Unit,
     var composeReply by remember(selected){mutableStateOf<ControllerSendDraft?>(null)}
     var resumeSendId by remember(selected){mutableStateOf<String?>(null)}
     var sendJournalTick by remember(selected){mutableIntStateOf(0)}
+    var operationRows by remember(selected){mutableStateOf<List<JSONObject>>(emptyList())}
+    var operationNotice by remember(selected){mutableStateOf("")}
     var privateSettingsError by remember(selected){mutableStateOf("")}
     var pendingSimSettings by remember(selected){mutableStateOf<Pair<JSONObject,JSONObject>?>(null)}
     var showReset by remember{mutableStateOf(false)}
     var resetCredential by remember{mutableStateOf("")}
+    var selfRevokeOperationId by remember{mutableStateOf<String?>(null)}
     var selectedDevice by remember{mutableStateOf<JSONObject?>(null)}
     var loadedLocationDevice by remember(selected){mutableStateOf("")}
     var locationSample by remember(selected){mutableStateOf<ControllerLocationSample?>(null)}
@@ -162,6 +165,7 @@ fun ControllerWorkspace(visible:Boolean,revision:Int,onScan:()->Unit,
     var manageChannelIndex by remember{mutableIntStateOf(-1)}
     var manageBusy by remember{mutableStateOf(false)}
     var manageError by remember{mutableStateOf("")}
+    var manageOperationId by remember{mutableStateOf<String?>(null)}
     var actionError by remember{mutableStateOf("")}
     var actionBusy by remember{mutableStateOf(false)}
     var pendingSensitiveTask by remember { mutableStateOf<Pair<JSONObject,String>?>(null) }
@@ -210,6 +214,7 @@ fun ControllerWorkspace(visible:Boolean,revision:Int,onScan:()->Unit,
         val observer=LifecycleEventObserver{_,event->
             if(event==Lifecycle.Event.ON_STOP){
                 historySearch=null
+                operationNotice=""
                 locationSample=null;loadedLocationDevice=""
                 locationState=nativeLabel("尚未读取","Not loaded")
             }
@@ -527,13 +532,9 @@ fun ControllerWorkspace(visible:Boolean,revision:Int,onScan:()->Unit,
         actionError="";actionBusy=true
         scope.launch{
             try{
-                val commandId=withContext(Dispatchers.IO){
+                val (commandId,record)=withContext(Dispatchers.IO){
                     val api=client?:throw SecurityException("管理授权已失效")
-                    if(action.startsWith("ota-") || action=="restore-history" || action.startsWith("network-")){
-                        if(credential.isNullOrBlank())throw SecurityException("此操作要求管理员二次验证")
-                        api.api("/api/v1/auth/elevate","POST",JSONObject()
-                            .put(if(secondFactorTotp)"totp" else "adminToken",credential))
-                    }
+                    val deviceId=device.getString("id")
                     val id=UUID.randomUUID().toString()
                     val now=System.currentTimeMillis()/1000
                     val energy=state.optString("effectiveEnergyMode",
@@ -560,15 +561,42 @@ fun ControllerWorkspace(visible:Boolean,revision:Int,onScan:()->Unit,
                         }
                     }
                     val cipher=api.encryptCommand(device,id,commandType,now,end,payload)
-                    api.api("/api/v1/devices/"+device.getString("id")+"/commands","POST",
-                        JSONObject().put("commandId",id).put("idempotencyKey",id)
-                            .put("type",commandType).put("createdAt",now)
-                            .put("expiresAt",end).put("ciphertext",cipher))
-                    id
+                    val body=JSONObject().put("commandId",id).put("idempotencyKey",id)
+                        .put("type",commandType).put("createdAt",now)
+                        .put("expiresAt",end).put("ciphertext",cipher)
+                    val needsElevation=action.startsWith("ota-") || action=="restore-history" || action.startsWith("network-")
+                    // Durable encrypted intent exists before any elevation/POST side effect.
+                    val record=ControllerOperationCoordinator.forClient(api).execute(
+                        ControllerOperationSpec(
+                            type=commandType,
+                            subjectId=deviceId,
+                            method="POST",
+                            path="/api/v1/devices/"+Uri.encode(deviceId)+"/commands",
+                            body=body,
+                            operationId=id,
+                            requiresElevation=needsElevation,
+                            initialEvidence=JSONObject().put("commandId",id).put("requested",true)
+                        ),
+                        credential=credential,
+                        totp=secondFactorTotp
+                    )
+                    id to record
                 }
                 lastCommandId=commandId;lastCommandPeer="";lastCommandDevice=device.optString("name")
-                lastCommandState="任务已入队，等待设备领取及最终 ACK"
-                commandTick++
+                val canonical=record.optString("canonicalState")
+                val canonicalKnown=OperationContract.isCanonical(canonical)
+                val outcome=if(canonicalKnown)OperationContract.outcomeFor(canonical) else ""
+                lastCommandState=ControllerOperationRules.summary(record)
+                if(!canonicalKnown||record.optString("localPhase")!="observed"||
+                    !(outcome=="success"||outcome=="pending")){
+                    actionError=ControllerOperationRules.summary(record)
+                }else{
+                    actionError=""
+                    lastCommandState="任务已入队，等待设备领取及最终 ACK · "+ControllerOperationRules.summary(record)
+                }
+                operationRows=withContext(Dispatchers.IO){ControllerOperationJournal(api=client!!).list()}
+                operationNotice=ControllerOperationRules.summary(record)+" · "+record.optString("operationId")
+                sendJournalTick++;commandTick++
             }catch(e:Exception){actionError=e.message?:"任务下发失败，请检查网络及设备状态"}
             finally{actionBusy=false}
         }
@@ -651,16 +679,23 @@ fun ControllerWorkspace(visible:Boolean,revision:Int,onScan:()->Unit,
                         lastCommandState=ControllerSendFacts.summary(status)
                         sendJournalTick++
                     }
-                    val recent=withContext(Dispatchers.IO){
+                    val (recent,operations)=withContext(Dispatchers.IO){
                         val recent=api.api("/api/v1/commands/recent?limit=50").optJSONArray("commands")?:JSONArray()
                         ControllerSendCoordinator.forClient(api).observe((0 until recent.length()).mapNotNull{recent.optJSONObject(it)})
-                        recent
+                        // Reuse this existing observation loop for GET-only recovery
+                        // of outstanding direct actions; no duplicate polling loop.
+                        ControllerOperationCoordinator.forClient(api).reconcileOutstanding()
+                        recent to ControllerOperationJournal(api=api).list()
                     }
+                    operationRows=operations
                     commandHistory=(0 until recent.length()).mapNotNull{recent.optJSONObject(it)}
                     sendJournalTick++
                     commandHistoryError=""
                     val current=commandHistory.firstOrNull{it.optString("commandId")==lastCommandId}
-                    if(current!=null&&lastCommandPeer.isEmpty())
+                    val direct=operationRows.firstOrNull{it.optString("operationId")==lastCommandId}
+                    if(direct!=null&&lastCommandPeer.isEmpty())
+                        lastCommandState=ControllerOperationRules.summary(direct)
+                    else if(current!=null&&lastCommandPeer.isEmpty())
                         lastCommandState=ControllerCommandProgress.describe(current)
                 }catch(e:Exception){
                     commandHistoryError=e.message?:"任务状态暂不可用，稍后将继续重试"
@@ -755,6 +790,10 @@ fun ControllerWorkspace(visible:Boolean,revision:Int,onScan:()->Unit,
         }else{
             if(error.isNotEmpty())Text(error,color=MaterialTheme.colorScheme.error,
                 modifier=Modifier.padding(horizontal=16.dp,vertical=6.dp))
+            if(operationNotice.isNotBlank())Text(operationNotice,
+                style=MaterialTheme.typography.labelSmall,
+                color=MaterialTheme.colorScheme.primary,
+                modifier=Modifier.padding(horizontal=16.dp,vertical=4.dp))
             if(tab==0){
                 LazyColumn(Modifier.weight(1f),
                     contentPadding=PaddingValues(16.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
@@ -824,9 +863,9 @@ fun ControllerWorkspace(visible:Boolean,revision:Int,onScan:()->Unit,
                         }
                     }
                     if(client!=null)item{
-                        ControllerSendCenter(client,sendJournalTick){id->
+                        ControllerSendCenter(client,sendJournalTick,{id->
                             resumeSendId=id;composeReply=null;showWrite=true
-                        }
+                        },secondFactorTotp)
                     }
                     item{
                         HubCard(Modifier.fillMaxWidth()){
@@ -971,6 +1010,17 @@ fun ControllerWorkspace(visible:Boolean,revision:Int,onScan:()->Unit,
                             HubSectionTitle(hubLabel("安全审计记录","Security audit"))
                             if(auditRows.isEmpty())Text(hubLabel("暂无近期审计记录","No recent audit records"),
                                 style=MaterialTheme.typography.bodySmall)
+                            if(operationRows.isNotEmpty()){
+                                HorizontalDivider(Modifier.padding(vertical=8.dp))
+                                Text(hubLabel("本机操作日志","Local operation journal"),
+                                    style=MaterialTheme.typography.labelLarge)
+                                operationRows.take(3).forEach{row->
+                                    Text(ControllerOperationRules.typeLabel(row.optString("type"))+" · "+
+                                        ControllerOperationRules.summary(row)+" · "+row.optString("operationId").take(18),
+                                        style=MaterialTheme.typography.bodySmall,
+                                        color=MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
                             auditRows.take(8).forEach{entry->
                                 Row(Modifier.fillMaxWidth().padding(vertical=5.dp),
                                     verticalAlignment=Alignment.CenterVertically,
@@ -1095,7 +1145,7 @@ fun ControllerWorkspace(visible:Boolean,revision:Int,onScan:()->Unit,
             if(origin==null)error="请输入合法的 HTTPS 管理地址"
             else{profiles=ControllerProfiles.list(context);chooseOrigin(origin);addUrl="";add=false}
         }){Text(hubLabel("添加","Add"))}},dismissButton={TextButton(onClick={add=false}){Text(hubLabel("取消","Cancel"))}})
-    if(showReset)AlertDialog(onDismissRequest={showReset=false},
+    if(showReset)AlertDialog(onDismissRequest={if(!busy){showReset=false;selfRevokeOperationId=null}},
         title={Text(hubLabel("清除本机授权？","Remove local authorization?"))},
         text={Column(verticalArrangement=Arrangement.spacedBy(10.dp)){
             Text("建议先撤销云端管理终端，再删除此手机的本地密钥。不会影响 SIM 节点短信。")
@@ -1105,20 +1155,62 @@ fun ControllerWorkspace(visible:Boolean,revision:Int,onScan:()->Unit,
             if(error.isNotEmpty())Text(error,color=MaterialTheme.colorScheme.error)
         }},
         confirmButton={
-            TextButton(enabled=!busy,onClick={
+            TextButton(enabled=!busy&&(selfRevokeOperationId==null||resetCredential.isNotBlank()),onClick={
                 val api=client?:return@TextButton
                 busy=true
                 scope.launch{
+                    val operationIdForRevoke=selfRevokeOperationId?:UUID.randomUUID().toString()
                     try{
-                        withContext(Dispatchers.IO){
-                            if(resetCredential.isNotBlank())api.api("/api/v1/auth/elevate","POST",
-                                JSONObject().put(if(secondFactorTotp)"totp" else "adminToken",resetCredential))
-                            api.api("/api/v1/controllers/revoke","POST",
-                                JSONObject().put("controllerId",api.controllerId()))
+                        val credential=resetCredential
+                        val retryId=selfRevokeOperationId
+                        val operationId=operationIdForRevoke
+                        val record=withContext(Dispatchers.IO){
+                            val coordinator=ControllerOperationCoordinator.forClient(api)
+                            if(retryId!=null){
+                                coordinator.retry(retryId,credential.ifBlank{null},secondFactorTotp)
+                            }else{
+                                coordinator.execute(
+                                    ControllerOperationSpec(
+                                        type="controller.revoke",
+                                        subjectKind="controller",
+                                        subjectId=api.controllerId(),
+                                        method="POST",
+                                        path="/api/v1/controllers/revoke",
+                                        body=JSONObject().put("controllerId",api.controllerId()),
+                                        operationId=operationId,
+                                        requiresElevation=credential.isNotBlank(),
+                                        initialEvidence=JSONObject().put("controllerIdSafe",api.controllerId().take(24))
+                                    ),
+                                    credential=credential.ifBlank{null},
+                                    totp=secondFactorTotp
+                                )
+                            }
                         }
-                        api.localReset();authorized=false;inboxPrivacy.clear();devices=emptyList();historySearch=null
-                        lastCommandId="";showReset=false;resetCredential="";error=""
-                    }catch(e:Exception){error="无法撤销云端授权："+(e.message?:"请检查网络或二次验证")}
+                        val canonical=record.optString("canonicalState")
+                        val succeeded=OperationContract.isCanonical(canonical)&&
+                            OperationContract.outcomeFor(canonical)=="success"
+                        if(!succeeded){
+                            selfRevokeOperationId=record.optString("operationId").ifBlank{operationId}
+                            error="无法确认云端撤销："+ControllerOperationRules.summary(record)+
+                                " · 编号 "+record.optString("operationId")
+                        }else{
+                            val receiptId=record.optString("operationId")
+                            api.localReset();authorized=false;inboxPrivacy.clear();devices=emptyList();historySearch=null
+                            lastCommandId="";operationRows=emptyList();selfRevokeOperationId=null
+                            operationNotice="已撤销云端管理终端 "+receiptId.take(12)+"…；本机加密操作记录与密钥已清除"
+                            showReset=false;resetCredential="";error=""
+                        }
+                    }catch(e:Exception){
+                        val pendingId=selfRevokeOperationId
+                        if(pendingId==null){
+                            val createdId=operationIdForRevoke
+                            val persisted=withContext(Dispatchers.IO){
+                                runCatching{ControllerOperationJournal(api=api).find(createdId)!=null}.getOrDefault(false)
+                            }
+                            if(persisted)selfRevokeOperationId=createdId
+                        }
+                        error="无法撤销云端授权："+(e.message?:"请检查网络或二次验证")
+                    }
                     finally{busy=false}
                 }
             }){Text(hubLabel("撤销云端并清除本机","Revoke on server and remove locally"))}
@@ -1127,7 +1219,9 @@ fun ControllerWorkspace(visible:Boolean,revision:Int,onScan:()->Unit,
             TextButton(onClick={
                 // Explicit offline-only fallback; this does not revoke Relay access.
                 client?.localReset();authorized=false;inboxPrivacy.clear();devices=emptyList();historySearch=null
-                lastCommandId="";resetCredential="";showReset=false
+                lastCommandId="";operationRows=emptyList();selfRevokeOperationId=null
+                operationNotice="已仅清除此手机授权；云端撤销未确认，相关本机加密记录已随授权清除"
+                resetCredential="";showReset=false
             }){Text(hubLabel("仅清除此手机","Remove only from this phone"))}
         })
     selectedDevice?.let{device->
@@ -1136,6 +1230,10 @@ fun ControllerWorkspace(visible:Boolean,revision:Int,onScan:()->Unit,
             Surface(Modifier.fillMaxSize(),color=MaterialTheme.colorScheme.background){
                 ControllerDeviceDetails(device,busy=actionBusy,
                     lastStatus=if(lastCommandDevice==device.optString("name"))lastCommandState else "",
+                    operationStatus=operationRows.firstOrNull{
+                        it.optJSONObject("subject")?.optString("kind")=="device"&&
+                            it.optJSONObject("subject")?.optString("id")==device.optString("id")
+                    }?.let{ControllerOperationRules.summary(it)+" · "+it.optString("operationId")}.orEmpty(),
                     error=actionError,
                     onClose={selectedDevice=null;actionError="";
                         locationSample=null;loadedLocationDevice=""},
@@ -1144,6 +1242,7 @@ fun ControllerWorkspace(visible:Boolean,revision:Int,onScan:()->Unit,
                         pendingManageAction=device to action
                         manageValue=device.optString("name")
                         manageCredential="";manageConfirm="";manageChannelIndex=-1;manageError=""
+                        manageOperationId=null
                     },
                     onAdvanced={
                         context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW,
@@ -1173,7 +1272,7 @@ fun ControllerWorkspace(visible:Boolean,revision:Int,onScan:()->Unit,
     }
     pendingManageAction?.let{(device,action)->
         val destructive=action in listOf("purge","revoke","delete","location-purge")
-        val sensitive=destructive || action=="network"
+        val sensitive=destructive || action=="network" || action=="reset-request"
         val channels=ControllerNodePolicy.channels(device)
         val title=when(action){
             "rename"->hubLabel("修改设备名称","Rename node")
@@ -1181,16 +1280,18 @@ fun ControllerWorkspace(visible:Boolean,revision:Int,onScan:()->Unit,
             "purge"->hubLabel("清理中继短信","Purge relay SMS")
             "location-purge"->hubLabel("清理中继位置","Purge relay location")
             "revoke"->hubLabel("撤销设备授权","Revoke device")
+            "reset-request"->hubLabel("请求重置设备","Request device reset")
             else->hubLabel("强制删除设备","Force delete device")
         }
         AlertDialog(
-            onDismissRequest={if(!manageBusy)pendingManageAction=null},
+            onDismissRequest={if(!manageBusy){pendingManageAction=null;manageOperationId=null}},
             title={Text(title)},
             text={Column(Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement=Arrangement.spacedBy(10.dp)){
                 Text(device.optString("name").ifBlank{"SIM Node"},
                     fontWeight=FontWeight.SemiBold)
                 if(action=="rename")OutlinedTextField(manageValue,{manageValue=it.take(80)},
+                    enabled=manageOperationId==null,
                     label={Text(hubLabel("新设备名称","Device name"))},singleLine=true)
                 if(action=="network"){
                     Text(hubLabel("Android 只能使用系统设定的默认数据 SIM；选择监控卡不会切换系统默认卡。",
@@ -1211,6 +1312,11 @@ fun ControllerWorkspace(visible:Boolean,revision:Int,onScan:()->Unit,
                         }
                     }
                 }
+                if(action=="reset-request"){
+                    Text(hubLabel("将标记设备为待重置并阻止后续任务；设备下次上线后执行本地清理。此操作不能由手机端撤回。",
+                        "Marks the node reset-pending and blocks further commands; local cleanup runs when the node reconnects."),
+                        color=MaterialTheme.colorScheme.error,style=MaterialTheme.typography.bodySmall)
+                }
                 if(destructive){
                     Text(when(action){
                         "purge"->hubLabel("删除该设备在中继服务器保存的短信内容及共享池副本，不能撤销。保留必要发送状态以防止重复发送；设备本地原始短信不受影响。",
@@ -1226,7 +1332,7 @@ fun ControllerWorkspace(visible:Boolean,revision:Int,onScan:()->Unit,
                             label={Text(when(action){"purge"->"输入 PURGE";"location-purge"->"输入 LOCATION";else->"输入 DELETE"})},
                             singleLine=true)
                 }
-                if(sensitive)OutlinedTextField(manageCredential,{manageCredential=it},
+                if(sensitive||manageOperationId!=null)OutlinedTextField(manageCredential,{manageCredential=it},
                     label={Text(if(secondFactorTotp)"管理员二次验证 TOTP" else "管理员令牌")},
                     singleLine=true,visualTransformation=PasswordVisualTransformation())
                 if(manageError.isNotBlank())
@@ -1234,8 +1340,8 @@ fun ControllerWorkspace(visible:Boolean,revision:Int,onScan:()->Unit,
                         style=MaterialTheme.typography.bodySmall)
             }},
             confirmButton={TextButton(
-                enabled=!manageBusy && (action!="rename" || manageValue.trim().isNotEmpty()) &&
-                    (!sensitive || manageCredential.isNotBlank()) &&
+                enabled=!manageBusy && (action!="rename" || manageOperationId!=null || manageValue.trim().isNotEmpty()) &&
+                    ((!sensitive&&manageOperationId==null) || manageCredential.isNotBlank()) &&
                     (action!="purge" || manageConfirm=="PURGE") &&
                     (action!="location-purge" || manageConfirm=="LOCATION") &&
                     (action!="delete" || manageConfirm=="DELETE") &&
@@ -1254,42 +1360,86 @@ fun ControllerWorkspace(visible:Boolean,revision:Int,onScan:()->Unit,
                             val value=manageValue.trim()
                             val credential=manageCredential
                             scope.launch{
+                                val retryId=manageOperationId
+                                val operationId=retryId?:UUID.randomUUID().toString()
                                 try{
-                                    withContext(Dispatchers.IO){
-                                        if(sensitive)api.api("/api/v1/auth/elevate","POST",
-                                            JSONObject().put(if(secondFactorTotp)"totp" else "adminToken",credential))
-                                        val uri="/api/v1/devices/"+device.getString("id")
-                                        when(action){
-                                            "rename"->api.api(uri+"/manage","POST",JSONObject()
-                                                .put("action","rename").put("name",value))
-                                            "revoke"->api.api(uri+"/manage","POST",JSONObject()
-                                                .put("action","revoke"))
-                                            "purge"->api.api(uri+"/sms","DELETE")
-                                             "location-purge"->api.api(uri+"/location","DELETE")
-                                            "delete"->api.api(uri,"DELETE")
-                                            else->throw IllegalArgumentException("Unsupported device action")
+                                    val record=withContext(Dispatchers.IO){
+                                        val coordinator=ControllerOperationCoordinator.forClient(api)
+                                        if(retryId!=null){
+                                            coordinator.retry(retryId,credential,secondFactorTotp)
+                                        }else{
+                                            val uri="/api/v1/devices/"+Uri.encode(device.getString("id"))
+                                            val spec=when(action){
+                                                "rename"->ControllerOperationSpec(type="device.rename",
+                                                    subjectId=device.getString("id"),method="POST",path=uri+"/manage",
+                                                    body=JSONObject().put("action","rename").put("name",value),
+                                                    operationId=operationId)
+                                                "revoke"->ControllerOperationSpec(type="device.revoke",
+                                                    subjectId=device.getString("id"),method="POST",path=uri+"/manage",
+                                                    body=JSONObject().put("action","revoke"),requiresElevation=true,
+                                                    operationId=operationId)
+                                                "purge"->ControllerOperationSpec(type="privacy.sms_purge",
+                                                    subjectId=device.getString("id"),method="DELETE",path=uri+"/sms",
+                                                    requiresElevation=true,operationId=operationId)
+                                                "location-purge"->ControllerOperationSpec(type="privacy.location_purge",
+                                                    subjectId=device.getString("id"),method="DELETE",path=uri+"/location",
+                                                    requiresElevation=true,operationId=operationId)
+                                                "delete"->ControllerOperationSpec(type="device.delete",
+                                                    subjectId=device.getString("id"),method="DELETE",path=uri,
+                                                    requiresElevation=true,operationId=operationId)
+                                                "reset-request"->ControllerOperationSpec(type="device.reset",
+                                                    subjectId=device.getString("id"),method="POST",path=uri+"/reset-request",
+                                                    requiresElevation=true,operationId=operationId)
+                                                else->throw IllegalArgumentException("Unsupported device action")
+                                            }
+                                            coordinator.execute(spec,credential=credential, totp=secondFactorTotp)
                                         }
                                     }
-                                    pendingManageAction=null
-                                    if(action=="location-purge"){
-                                        locationSample=null
-                                        loadedLocationDevice=device.optString("id")
-                                        locationState=nativeLabel("服务器位置密文已删除","Relay location deleted")
-                                    }else if(destructive){
-                                        // A removed or revoked source must disappear from
-                                        // the decrypted inbox immediately, not on next restart.
-                                        inboxPrivacy.clear();historySearch=null;lastEventSeq=0L;page=0;cursors=emptyList()
-                                        if(action!="purge")selectedDevice=null
-                                        load("latest")
-                                    }else refreshDelta()
-                                }catch(e:Exception){manageError=e.message?:"操作失败，请检查权限和设备状态"}
+                                    val canonical=record.optString("canonicalState")
+                                    val canonicalKnown=OperationContract.isCanonical(canonical)
+                                    val outcome=if(canonicalKnown)OperationContract.outcomeFor(canonical) else ""
+                                    // A reset request is accepted as soon as the Relay
+                                    // records it as queued; waiting for the node to act
+                                    // would leave the dialog stuck on "retry".
+                                    val acceptedPending=action=="reset-request"&&outcome=="pending"
+                                    val succeeded=canonicalKnown&&(outcome=="success"||acceptedPending)
+                                    operationRows=withContext(Dispatchers.IO){ControllerOperationJournal(api=api).list()}
+                                    sendJournalTick++;commandTick++
+                                    operationNotice=ControllerOperationRules.summary(record)+" · "+record.optString("operationId")
+                                    if(!succeeded){
+                                        manageOperationId=record.optString("operationId").ifBlank{operationId}
+                                        manageError=ControllerOperationRules.summary(record)+
+                                            " · 编号 "+record.optString("operationId")
+                                    }else{
+                                        manageOperationId=null
+                                        pendingManageAction=null
+                                        if(action=="location-purge"){
+                                            locationSample=null
+                                            loadedLocationDevice=device.optString("id")
+                                            locationState=nativeLabel("服务器位置密文已删除","Relay location deleted")
+                                        }else if(destructive){
+                                            // A removed or revoked source must disappear from
+                                            // the decrypted inbox immediately, not on next restart.
+                                            inboxPrivacy.clear();historySearch=null;lastEventSeq=0L;page=0;cursors=emptyList()
+                                            if(action!="purge")selectedDevice=null
+                                            load("latest")
+                                        }else refreshDelta()
+                                    }
+                                }catch(e:Exception){
+                                    val persisted=withContext(Dispatchers.IO){
+                                        runCatching{ControllerOperationJournal(api=api).find(operationId)!=null}.getOrDefault(false)
+                                    }
+                                    if(persisted)manageOperationId=operationId
+                                    manageError=e.message?:"操作失败，请检查权限和设备状态"
+                                }
                                 finally{manageBusy=false;manageCredential="";manageConfirm=""}
                             }
                         }
                     }
-                }){Text(hubLabel("确认","Confirm"))}},
+                }){Text(if(manageOperationId!=null)hubLabel("重新验证并重试","Re-authenticate and retry")
+                    else hubLabel("确认","Confirm"))}},
             dismissButton={TextButton(enabled=!manageBusy,onClick={
-                pendingManageAction=null;manageCredential="";manageConfirm="";manageError=""
+                pendingManageAction=null;manageOperationId=null;manageCredential="";manageConfirm="";manageError=""
             }){Text(hubLabel("取消","Cancel"))}}
         )
     }

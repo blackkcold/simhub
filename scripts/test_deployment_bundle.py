@@ -87,7 +87,7 @@ class DeploymentBundleTests(unittest.TestCase):
                     remote_files = {}
                     calls = []
                     with sqlite3.connect(Path(tmp) / "live.db") as connection:
-                        connection.execute("PRAGMA user_version=13")
+                        connection.execute("PRAGMA user_version=14")
                         connection.execute("CREATE TABLE events (ciphertext TEXT)")
                         connection.execute("INSERT INTO events VALUES ('encrypted-fixture')")
 
@@ -129,7 +129,7 @@ class DeploymentBundleTests(unittest.TestCase):
                             return ""
                         self.assertEqual(args[:5], ("exec", "-T", "simhub", "python3", "-c"))
                         if "PRAGMA user_version" in args[5]:
-                            return "13"
+                            return "14"
                         # Execute the backup's SQLite work on a disposable live DB.
                         import ast
                         program = ast.parse(args[5])
@@ -143,7 +143,7 @@ class DeploymentBundleTests(unittest.TestCase):
 
                     info = {"version": next_version, "assets": {"update-manifest.json": "fixture://manifest"}}
                     manifest = {"schemaVersion": 1, "channel": channel, "release": next_version,
-                                "server": {"dbSchema": 13, "image": image}}
+                                "server": {"dbSchema": 14, "image": image}}
                     readiness = [False, True] if fail_readiness else [True]
                     with patch.object(updater.os, "geteuid", return_value=1000), \
                             patch.object(updater, "run", side_effect=host), \

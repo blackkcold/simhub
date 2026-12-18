@@ -10,6 +10,7 @@ public final class BootReceiver extends BroadcastReceiver {
         // An explicit broadcast can bypass the manifest's intent filter.
         // Accept only the system action declared for this receiver.
         if(action==null||!action.equals(Intent.ACTION_BOOT_COMPLETED))return;
+        EnrollmentManager.resumePendingReset(c);
         SyncJobService.schedule(c);SyncJobService.scheduleNow(c);
         AgentConfig cfg=new AgentConfig(c);
         if(cfg.isEnrolled()&&cfg.alwaysOn()){

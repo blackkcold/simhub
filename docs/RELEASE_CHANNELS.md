@@ -132,3 +132,11 @@ Dev UI and diagnostics are labeled; Dev releases can be unreliable under
 carrier NAT, Doze and OEM battery restrictions. CI is not physical-device P2P
 acceptance. Production credentials, production SMS and personal OTP must not
 be copied into the Dev environment.
+
+
+## Schema 14 supervised migration
+
+The operation journal adds an additive schema-14 table. As with other schema
+increments, the updater's schema-equality gate rejects unattended schema-13 →
+schema-14 updates; use the documented backup/verify/supervised deployment path
+and confirm `/readyz` schemaVersion 14 before re-enabling normal updates.

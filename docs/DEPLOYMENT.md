@@ -172,13 +172,22 @@ Mount a JSON file to `SIMHUB_OTA_FILE`, for example:
 {
   "versionCode": 13,
   "versionName": "0.5.0",
+  "packageName": "com.blackkcold.simhub",
   "url": "https://github.com/blackkcold/simhub/releases/download/v0.5.0/simhub-agent-v0.5.0-release.apk",
-  "sha256": "...",
+  "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
   "notes": "Bug fixes"
 }
 ```
 
 The Android app only checks and opens the HTTPS download URL. It does not silently install APKs.
+
+**OTA metadata migration (schema-14 Dev prerelease and later):** local
+`SIMHUB_OTA_FILE` overrides are validated strictly and fail closed with HTTP
+`503 ota_unavailable` (logged as `OTA lookup failed`) when invalid. `packageName`
+is required and must match the channel (`com.blackkcold.simhub` for Stable,
+`com.blackkcold.simhub.dev` for Dev); `sha256` must be 64 hexadecimal characters.
+Older manual files that omit `packageName` or use placeholder checksums must be
+updated before upgrading the Relay.
 
 
 ## Retention, notifications and push tickle
@@ -256,3 +265,15 @@ SIMHUB_NOTIFY_NTFY_TOKEN=YOUR_TOPIC_WRITE_TOKEN
 ```
 
 The relay sends only `New OTP received` or `New SMS received`, never the actual OTP, sender, recipient or SMS body. Keep topic identifiers and provider tokens private. Configure a single provider to avoid duplicate notifications. PWA must be unlocked to decrypt the message. A push acknowledgement is not equivalent to on-device delivery.
+
+
+## Schema 14 (operation journal)
+
+Relay schema `PRAGMA user_version` is now 14 (additive `operations` table and
+`event_purge_fence`). The rootless updater refuses unattended upgrades when the
+manifest `dbSchema` differs from the live database. Perform a supervised
+migration: take a verified backup, stop the old Relay, deploy the schema-14
+image against the same volume, wait for `/readyz` to report
+`schemaVersion: 14`, then start the new service. Existing devices re-enroll or
+continue according to the normal compatibility rules; no SMS plaintext or Vault
+keys are copied by this migration.

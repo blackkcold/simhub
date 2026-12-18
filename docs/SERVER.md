@@ -97,7 +97,19 @@ Do not expose the relay directly over plaintext HTTP on the public Internet. See
 - `POST /api/v1/auth/session` — exchange Admin Token + optional TOTP for a short-lived HttpOnly session.
 - `GET /api/v1/stream` — authenticated Server-Sent Events wake-up channel for the PWA.
 - `GET /api/v1/metrics` — compact authenticated operational counters.
-- `DELETE /api/v1/events?before=<unix-seconds>` — purge old relay ciphertext.
+- `DELETE /api/v1/events?before=<unix-seconds>` — purge events with
+  `occurredAt <= before` (non-future cutoff) and atomically advance the global
+  `event_purge_fence`; later uploads at/before the cutoff receive suppressed
+  receipts, including via the rollback insert trigger. Optional
+  `X-SimHub-Operation-Id` provides exact-ID replay.
+- `DELETE /api/v1/devices/{id}/sms?expectedSmsEpoch=<n>` and
+  `DELETE /api/v1/devices/{id}/location?expectedActiveEpoch=<epoch>` — guarded
+  SMS/location purge; operation-journaled with allowlisted metadata evidence.
+- `POST /api/v1/devices/{id}/node-key-rotation` and
+  `POST /api/v1/devices/{id}/node-key-rotation/{opId}/cancel` — node-key
+  rotation operation lifecycle.
+- `GET /api/v1/operations/{operationId}` and `GET /api/v1/operations?...` —
+  operation journal (retention `SIMHUB_OPERATION_RETENTION_DAYS`, default 30).
 - `POST /api/v1/devices/{id}/token/prepare` / `commit` — crash-safe bearer-token rotation.
 - `GET /readyz` — DB/schema readiness for Docker and orchestration.
 - Optional `SIMHUB_PUSH_TICKLE_URL` — metadata-only command-available hook for an external FCM/OEM push adapter.

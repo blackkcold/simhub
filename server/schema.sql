@@ -119,6 +119,50 @@ CREATE TABLE IF NOT EXISTS command_tombstones(
   CHECK(retain_until>expires_at)
 );
 CREATE INDEX IF NOT EXISTS idx_command_tombstones_retention ON command_tombstones(retain_until);
+
+-- Unified metadata-only operation ledger for non-command Relay mutations.
+-- Command-backed operations remain in commands/command_tombstones and are
+-- projected by server/operations.py. No SMS content, phone number, token,
+-- ciphertext or key material belongs in evidence_json.
+CREATE TABLE IF NOT EXISTS operations(
+  id TEXT PRIMARY KEY,
+  type TEXT NOT NULL,
+  subject_kind TEXT NOT NULL,
+  subject_id TEXT NOT NULL,
+  actor_kind TEXT NOT NULL DEFAULT '',
+  actor_id_safe TEXT NOT NULL DEFAULT '',
+  state TEXT NOT NULL CHECK(state IN ('queued','dispatched','submitted','sent','delivered','succeeded','failed','rejected','expired','outcome_unknown')),
+  request_hash TEXT NOT NULL DEFAULT '',
+  idempotency_key TEXT NOT NULL DEFAULT '',
+  command_id TEXT NOT NULL DEFAULT '',
+  evidence_json TEXT NOT NULL DEFAULT '{}',
+  revision INTEGER NOT NULL DEFAULT 1,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL DEFAULT 0,
+  retain_until INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_operations_subject ON operations(subject_kind,subject_id,updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_operations_type_state ON operations(type,state);
+CREATE INDEX IF NOT EXISTS idx_operations_retention ON operations(retain_until);
+CREATE INDEX IF NOT EXISTS idx_operations_command ON operations(command_id);
+
+-- Global retention purge cutoff: re-uploaded events at or before this time
+-- are suppressed without reusing the SMS occurred_at privacy fence.
+CREATE TABLE IF NOT EXISTS event_purge_fence(
+  id INTEGER PRIMARY KEY CHECK(id=1),
+  purged_before INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO event_purge_fence(id,purged_before,updated_at) VALUES(1,0,0);
+-- Also suppress purged event re-insertion by earlier Relay binaries during a code-only rollback.
+CREATE TRIGGER IF NOT EXISTS reject_purged_event_insert
+BEFORE INSERT ON events
+WHEN EXISTS(SELECT 1 FROM event_purge_fence WHERE id=1 AND purged_before>0)
+  AND NEW.occurred_at <= (SELECT purged_before FROM event_purge_fence WHERE id=1)
+BEGIN
+  SELECT RAISE(ABORT,'event_purged');
+END;
 -- Also fence inserts by earlier Relay binaries during a code-only rollback.
 CREATE TRIGGER IF NOT EXISTS reject_purged_command_insert
 BEFORE INSERT ON commands

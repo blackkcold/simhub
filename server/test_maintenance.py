@@ -50,3 +50,27 @@ class MaintenanceTest(unittest.TestCase):
 
 if __name__=='__main__':
     unittest.main(verbosity=2)
+
+class OperationsMaintenanceTests(unittest.TestCase):
+    def test_terminal_operations_are_pruned_only_after_retain_until(self):
+        with tempfile.TemporaryDirectory() as td:
+            db=Path(td)/"ops.db"; old=srv.DB_PATH
+            try:
+                srv.DB_PATH=db; srv.init_db()
+                now=int(time.time())
+                with sqlite3.connect(db) as con:
+                    con.execute("INSERT INTO operations(id,type,subject_kind,subject_id,actor_kind,actor_id_safe,state,request_hash,evidence_json,created_at,updated_at,retain_until) VALUES('expired-op','device.delete','device','d','admin','direct','succeeded','h','{}',1,1,?)",(now-1,))
+                    con.execute("INSERT INTO operations(id,type,subject_kind,subject_id,actor_kind,actor_id_safe,state,request_hash,evidence_json,created_at,updated_at,retain_until) VALUES('live-op','device.reset','device','d','admin','direct','queued','h','{}',1,1,0)")
+                    con.execute("INSERT INTO operations(id,type,subject_kind,subject_id,actor_kind,actor_id_safe,state,request_hash,evidence_json,created_at,updated_at,expires_at,retain_until) VALUES('stale-op','device.token.rotate','device','d','device','d','queued','h','{}',1,1,?,?)",(now-1,now+86400))
+                    con.execute("INSERT INTO operations(id,type,subject_kind,subject_id,actor_kind,actor_id_safe,state,request_hash,evidence_json,created_at,updated_at,retain_until) VALUES('past-retain-op','device.token.rotate','device','d','device','d','queued','h','{}',1,1,?)",(now-1,))
+                removed=srv.run_maintenance()
+                self.assertGreaterEqual(removed['operations'],2)
+                self.assertGreaterEqual(removed['expiredOperations'],2)
+                with sqlite3.connect(db) as con:
+                    self.assertEqual(con.execute("SELECT COUNT(*) FROM operations WHERE id='expired-op'").fetchone()[0],0)
+                    self.assertEqual(con.execute("SELECT COUNT(*) FROM operations WHERE id='past-retain-op'").fetchone()[0],0)
+                    self.assertEqual(con.execute("SELECT COUNT(*) FROM operations WHERE id='live-op'").fetchone()[0],1)
+                    stale=con.execute("SELECT state FROM operations WHERE id='stale-op'").fetchone()
+                    self.assertEqual(stale[0],'expired')
+            finally:
+                srv.DB_PATH=old

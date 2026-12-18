@@ -84,4 +84,32 @@ class ControllerPeerIntentTest {
         assertEquals("original_request_expired",coordinator.submit(id).getString("error"))
         assertEquals(1,peer.posts.size)
     }
+
+    @Test fun peerSentReceiptIsExplicitlyArchivableAndNeverSilentlyResent(){
+        val store=Journal();val peer=Peer().apply{loseResponse=false}
+        val coordinator=ControllerSendCoordinator(store,peer){1000L}
+        val id=coordinator.prepare(listOf(node()),draft()).getString("id")
+        val observed=coordinator.submit(id)
+        assertEquals("queued",observed.getString("canonicalState"))
+        peer.known=JSONObject().put("commandId",id).put("deviceId","node").put("type","sms.send")
+            .put("state","sent").put("result",JSONObject().put("relayAccepted",true))
+        val sent=coordinator.submit(id)
+        assertEquals("sent",sent.getString("canonicalState"))
+        assertEquals("sent",sent.getString("state"))
+        assertTrue(coordinator.canArchive(id))
+        assertTrue(coordinator.archive(id))
+        assertNull(coordinator.find(id))
+        assertEquals(1,peer.posts.size)
+    }
+    @Test fun peerOperationEvidenceAllowsPeerMetadataAndDropsSecrets(){
+        val raw=JSONObject().put("peerIdSafe","peer-12345678").put("pairGeneration","gen-1")
+            .put("receiptState","sent").put("body","private sms body")
+        val cleaned=ControllerOperationRules.sanitizeEvidence("sms.send",raw)
+        assertEquals("peer-12345678",cleaned.getString("peerIdSafe"))
+        assertEquals("gen-1",cleaned.getString("pairGeneration"))
+        assertEquals("sent",cleaned.getString("receiptState"))
+        assertFalse(cleaned.has("body"))
+        val bad=ControllerOperationRules.sanitizeEvidence("sms.send",JSONObject().put("token","secret-value"))
+        assertFalse(bad.toString().contains("secret-value"))
+    }
 }

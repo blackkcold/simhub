@@ -46,7 +46,7 @@ class BackupTests(unittest.TestCase):
         (root / "data").mkdir()
         connection = sqlite3.connect(root / "data/simhub.db")
         connection.execute("PRAGMA journal_mode=WAL")
-        connection.execute("PRAGMA user_version=13")
+        connection.execute("PRAGMA user_version=14")
         connection.execute("CREATE TABLE events (id INTEGER PRIMARY KEY,ciphertext TEXT)")
         connection.execute("INSERT INTO events VALUES (1, 'encrypted-snapshot-fixture')")
         connection.commit()

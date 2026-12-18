@@ -67,6 +67,9 @@ public final class ApiClient {
     }
     /** Coalesced, event-first sync. An idle timer never rescans SMS or regenerates SIM inventory. */
     public void syncCycle(){
+        if(EnrollmentResetJournal.isActive(c)){
+            if(!EnrollmentManager.resumePendingReset(c))return;
+        }
         if(cfg.resetPending()){
             if(cfg.resetRecoveryRequired())return;
             if(!SYNC_BUSY.compareAndSet(false,true))return;
@@ -101,6 +104,7 @@ public final class ApiClient {
         boolean commandFallback=!RelayForegroundService.isRunning() &&
                 EnergyPolicy.due(c,"command_fallback",EnergyPolicy.commandFallbackIntervalMs(c),now);
         boolean outstanding=NodeLocationManager.purgePending(c) || poolRetry || RemoteOta.needsStateUpload(c) || DeviceMetadataSync.fullDirty(c) || DeviceMetadataSync.needsLight(c) || pendingBefore>0 || store.pendingCommandAckCount()>0 ||
+                store.pendingSmsCount()>0 || store.hasStaleClaims(120) ||
                 !cfg.pendingPairId().isBlank() || cfg.tokenRotationPending();
         if(!maintenance&&!reconciliation&&!providerDirty&&!providerFollowup&&!outstanding&&!commandFallback){
             SYNC_BUSY.set(false);return;
@@ -147,12 +151,8 @@ public final class ApiClient {
             if(recoverPendingDeviceToken())return;
             if(maintenance&&checkServerReset())return;
             if(maintenance)rotateDeviceTokenIfNeeded();
-            store.recoverStaleClaims();
-            if(maintenance){
-                for(String id:store.expireStalePendingSms(48L*3600)){
-                    store.finishCommandAndQueueAck(id,"outcome_unknown",new JSONObject().put("reason","status_timeout"));
-                }
-            }
+            store.recoverStaleClaims(c);
+            PendingSmsReconciler.reconcile(c);
             // Remote commands are NOT tied to SIM inventory/heartbeat cadence.
             // Foreground nodes poll via CommandTransport, others use durable
             // best-effort jobs; do not discard a queued command for 15 minutes.
@@ -359,7 +359,14 @@ public final class ApiClient {
         synchronized(TOKEN_LOCK){
             if(!cfg.tokenRotationPending())return false;
             String pending=cfg.pendingDeviceToken();
-            if(pending==null||pending.isBlank())throw new IOException("pending_device_token_unavailable");
+            if(pending==null||pending.isBlank()){
+                // A crash between candidate-secret erase and journal flag commit
+                // leaves nothing to verify; clear the flag without touching the
+                // currently active credential and retain metadata evidence.
+                cfg.clearPendingDeviceTokenJournal("candidate_missing_cleared");
+                AppLogger.w(c,"ApiClient","Pending device-token candidate missing; journal cleared");
+                return false;
+            }
             String base="/api/v1/devices/"+cfg.deviceId();
             try{
                 JSONObject committed=requestWithToken("POST",base+"/token/commit",new JSONObject(),pending);
@@ -383,6 +390,7 @@ public final class ApiClient {
                         cfg.markRemoteResetPending();EnrollmentManager.notifyStateChanged(c);
                         performPendingReset();return true;
                     }
+                    cfg.recordTokenRotationResult("candidate_ambiguous_retained");
                     throw rejected; // Conflicting server response: retain the journal.
                 }
                 // Only a definitive candidate rejection AND recognized previous
@@ -488,7 +496,7 @@ public final class ApiClient {
         if(!commandId.matches("[A-Za-z0-9_-]{16,80}"))throw new SecurityException("invalid_peer_carrier_id");
         request("POST","/api/v1/devices/"+cfg.deviceId()+"/commands/"+commandId+"/peer-response",new JSONObject().put("frame",frame));
     }
-    public void flushCommandAcks()throws Exception{int sent=0;for(JSONObject a:LocalStore.get(c).pendingCommandAcks(100)){String id=a.getString("commandId"),state=a.getString("state");request("POST","/api/v1/devices/"+cfg.deviceId()+"/commands/"+id+"/ack",new JSONObject().put("state",state).put("result",a.optJSONObject("result")==null?new JSONObject():a.optJSONObject("result")));LocalStore.get(c).markCommandAckSent(id,state);sent++;}if(sent>0)AppLogger.i(c,"ApiClient","Uploaded command acknowledgements count="+sent);}
+    public void flushCommandAcks()throws Exception{int sent=0;for(JSONObject a:LocalStore.get(c).pendingCommandAcks(100)){String id=a.getString("commandId"),state=a.getString("state");if(!NodeCommandIdPolicy.mayQueueRelayAck(id)){LocalStore.get(c).markCommandAckSent(id,state);continue;}request("POST","/api/v1/devices/"+cfg.deviceId()+"/commands/"+id+"/ack",new JSONObject().put("state",state).put("result",a.optJSONObject("result")==null?new JSONObject():a.optJSONObject("result")));LocalStore.get(c).markCommandAckSent(id,state);RemoteOta.onCommandAckUploaded(c,id,state);sent++;}if(sent>0)AppLogger.i(c,"ApiClient","Uploaded command acknowledgements count="+sent);}
     // -- center-assisted signaling (opaque frames only) ----------------------
     /**
      * Node surface of the signaling routes. The device token never leaves the node;

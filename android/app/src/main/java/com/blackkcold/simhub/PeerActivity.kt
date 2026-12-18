@@ -109,7 +109,7 @@ class PeerActivity:ComponentActivity(){
         val secrets=SecretStore(applicationContext)
         recentSendIds=peers.mapNotNull{p->
             val id=p.optString("id")
-            try{secrets.getString("p2p.lastCommand.$id")?.let{id to it}}catch(_:Exception){null}
+            try{secrets.getString(PeerStore.lastCommandKey(id))?.let{id to it}}catch(_:Exception){null}
         }.toMap()
         selected?.let{p->selected=peers.find{it.optString("id")==p.optString("id")}}
     }
@@ -117,6 +117,7 @@ class PeerActivity:ComponentActivity(){
                     e.message?.contains("peer_ice_not_connected")==true->"无法建立数据直连。请保持两台设备联网、启动前台连接服务；受限 NAT 无法保证穿透。"
                     e.message?.contains("public_peer_unavailable")==true->"公网发现尚未完成。请确认双机扫码已完成，等待信令连接后重试。"
                     e.message?.contains("relay_peer_response_pending")==true->"Relay 已接收请求，但设备尚未确认处理。请查询原任务状态。"
+                    e.message?.contains("peer_publication_drain_pending")==true->"撤销清理正等待进行中的发布结束；待清理状态已保存，将在完成或下次启动时继续清理。"
                     else->"设备暂时不可达。请检查两端网络与前台服务；无 Relay 授权时不会隐藏转发短信。"
                 }}}finally{busy=false;reload()}}}
     private fun requestAccess(){if(!SmsAccessPolicy.rolePermitsAccess(this)){getSystemService(RoleManager::class.java)?.let{role.launch(it.createRequestRoleIntent(RoleManager.ROLE_SMS))};return};val list=mutableListOf(Manifest.permission.READ_SMS,Manifest.permission.RECEIVE_SMS,Manifest.permission.READ_PHONE_STATE);if(Build.VERSION.SDK_INT>=33)list.add(Manifest.permission.POST_NOTIFICATIONS);if(Build.VERSION.SDK_INT>=37)list.add("android.permission.ACCESS_LOCAL_NETWORK");if(SmsSendPolicy.canSend(this)||getSystemService(RoleManager::class.java)?.isRoleHeld(RoleManager.ROLE_SMS)==true)list.add(Manifest.permission.SEND_SMS);permissions.launch(list.toTypedArray())}
@@ -142,13 +143,14 @@ class PeerActivity:ComponentActivity(){
     }
     /** One stable request ID per unresolved async operation, including after app restart. */
     private fun pendingKey(peerId:String,action:String,tail:String):String =
-        "p2p.pending."+PeerCrypto.digest(PeerCrypto.utf8("$peerId|$action|$tail"))
-    private suspend fun pendingId(key:String):String=withContext(Dispatchers.IO){
-        val secrets=SecretStore(applicationContext)
-        secrets.getString(key) ?: UUID.randomUUID().toString().also{secrets.putString(key,it)}
+        PeerStore.pendingKey(peerId,action,tail)
+    private suspend fun pendingId(peerId:String,key:String):String=withContext(Dispatchers.IO){
+        store().pendingIdValue(peerId,key) ?: UUID.randomUUID().toString().also{
+            store().rememberPendingId(peerId,key,it)
+        }
     }
-    private suspend fun clearPendingId(key:String)=withContext(Dispatchers.IO){
-        SecretStore(applicationContext).remove(key)
+    private suspend fun clearPendingId(peerId:String,key:String)=withContext(Dispatchers.IO){
+        store().clearPendingId(peerId,key)
     }
     private suspend fun load(older:Boolean){
         val p=selected?:return
@@ -156,7 +158,7 @@ class PeerActivity:ComponentActivity(){
         val req=JSONObject().put("action","sms.page").put("limit",100)
         if(older&&cursor!=null)req.put("cursor",cursor)
         val key=pendingKey(p.getString("id"),"sms.page",if(older)cursor?.toString()?:"older" else "latest")
-        val page=rpc(p,pendingId(key),req)
+        val page=rpc(p,pendingId(p.getString("id"),key),req)
         if(generation!=peerEpoch||selected?.optString("id")!=p.optString("id")||!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))return
         if(page.optString("state")=="queued"){
             notice="短信读取请求已由 Relay Lite 加密暂存，目标设备在线处理后可自动或手动重试查询结果"
@@ -166,19 +168,19 @@ class PeerActivity:ComponentActivity(){
             notice="短信读取未完成：${page.optString("reason",page.optString("state"))}"
             return
         }
-        clearPendingId(key)
+        clearPendingId(p.getString("id"),key)
         page.optJSONArray("messages")?.let{rows->
             for(i in 0 until rows.length())rows.getJSONObject(i).put("deviceId",p.getString("id"))
         }
         if(inbox.accept(page.toString(),older,older)){cursor=page.optJSONObject("cursor");historyMode=older}
         if(!older){
             val stateKey=pendingKey(p.getString("id"),"device.state","latest")
-            val stateResult=rpc(p,pendingId(stateKey),JSONObject().put("action","device.state"))
+            val stateResult=rpc(p,pendingId(p.getString("id"),stateKey),JSONObject().put("action","device.state"))
             if(stateResult.optString("state")=="queued"){
                 notice="设备状态已提交 Relay Lite，待远端回应"
                 return
             }
-            if(stateResult.optString("state")=="succeeded")clearPendingId(stateKey)
+            if(stateResult.optString("state")=="succeeded")clearPendingId(p.getString("id"),stateKey)
             if(generation!=peerEpoch||selected?.optString("id")!=p.optString("id")||!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))return
             remoteState=stateResult.optJSONObject("device")
             stateResult.optJSONObject("relayHint")?.let{hint->withContext(Dispatchers.IO){val fresh=store().peer(p.getString("id"));fresh.put("relayHint",hint);store().update(fresh)}}
@@ -221,7 +223,10 @@ class PeerActivity:ComponentActivity(){
     }
     private fun select(p:JSONObject){
         peerEpoch++;selectionRefresh?.cancel();pendingTarget=null;pendingCommands=emptyList();selected=p;tab=1;qr="";cursor=null;historyMode=false;remoteState=null;inbox.clear()
-        PeerInboxCache.restore(applicationContext,p.getString("id"),inbox)
+        // Never restore a pre-re-pair snapshot for a pending/revoked profile;
+        // PeerStore.save/revoke already sweep the old cache before replacing keys.
+        if(p.optString("pairState")=="ACTIVE")PeerInboxCache.restore(applicationContext,p.getString("id"),inbox)
+        else PeerInboxCache.clear(applicationContext,p.getString("id"))
         // Switching peers must not be lost while an older request is still in flight.
         val generation=peerEpoch
         selectionRefresh=lifecycleScope.launch{
@@ -248,7 +253,7 @@ class PeerActivity:ComponentActivity(){
     private fun send(){val p=selected?:return;if(selectedSendChannel()==null){notice="发送设备或 SIM 版本已变化，请重新选择；未切换发送路由";return}
         if(sendId==null){sendId=UUID.randomUUID().toString();sendRequest=JSONObject().put("action","sms.send").put("to",recipient).put("body",body).put("channelId",sendChannelId).put("channelRevision",sendChannelRevision).put("commandExpires",System.currentTimeMillis()/1000+120)}
         val id=sendId!!;val request=sendRequest!!
-        work{withContext(Dispatchers.IO){SecretStore(applicationContext).putString("p2p.lastCommand.${p.getString("id")}",id)}
+        work{withContext(Dispatchers.IO){SecretStore(applicationContext).putString(PeerStore.lastCommandKey(p.getString("id")),id)}
             val result=withContext(Dispatchers.IO){PeerHubGateway.send(applicationContext,p.getString("id"),id,request)}
             if(selected?.optString("id")!=p.optString("id"))return@work
             val state=result.optString("state")
@@ -286,7 +291,7 @@ class PeerActivity:ComponentActivity(){
             onDismissRequest={if(!busy)revokeTarget=null},
             title={Text(if(target.optString("pairState")=="PENDING")"取消待确认配对？" else "撤销此设备授权？")},
             text={Text("将立即清除本机此配对的密钥与缓存。远端已下载的内容无法追回；离线远端的清理不代表已经完成。")},
-            confirmButton={Button(onClick={if(!busy){revokeTarget=null;work{withContext(Dispatchers.IO){store().revoke(target.getString("id"));PeerInboxCache.clear(applicationContext,target.getString("id"));SecretStore(applicationContext).remove("p2p.lastCommand.${target.getString("id")}")};if(selected?.optString("id")==target.optString("id")){inbox.clear();selected=null;tab=0};PeerCenterConnector.closePeer(target.getString("id"));notice="本机授权已撤销；对端离线时仍需单独清理其本地配对数据"}}}){Text("确认撤销")}},
+            confirmButton={Button(onClick={if(!busy){val id=target.getString("id");revokeTarget=null;work{withContext(Dispatchers.IO){store().revoke(id)};if(selected?.optString("id")==id){inbox.clear();selected=null;tab=0};PeerCenterConnector.closePeer(id);notice="本机授权与缓存已按统一清理流程撤销；对端离线时仍需单独清理其本地配对数据"}}}){Text("确认撤销")}},
             dismissButton={TextButton(onClick={revokeTarget=null}){Text("保留授权")}}
         )}
         pendingTarget?.let{p->AlertDialog(
@@ -296,7 +301,10 @@ class PeerActivity:ComponentActivity(){
                 if(pendingCommands.isEmpty())Text("当前没有待确认的命令")
                 pendingCommands.forEach{cmd->
                     val expired=cmd.optString("state")=="expired"
-                    Text("命令尾号 ${cmd.optString("id").takeLast(8)} · ${if(expired)"已过期（仅查询状态）" else "等待确认 / 可重试原命令"}",style=MaterialTheme.typography.bodySmall)
+                    val receipt=cmd.optString("receiptState")
+                    Text("命令尾号 ${cmd.optString("id").takeLast(8)} · ${if(expired)"已过期（仅查询状态）" else "等待确认 / 可重试原命令"}"+
+                        if(receipt.isNotBlank())" · 回执 ${ControllerOperationRules.stateLabel(receipt)}" else "",
+                        style=MaterialTheme.typography.bodySmall)
                     OutlinedButton(onClick={work{
                         val commandId=cmd.getString("id")
                         val result=if(expired)rpc(p,UUID.randomUUID().toString(),JSONObject().put("action","command.status").put("commandId",commandId))

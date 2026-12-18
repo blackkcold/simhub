@@ -112,6 +112,7 @@ class SetupTests(unittest.TestCase):
                             patch.object(setup, "CADDY", root / "Caddyfile"), patch.object(setup, "check_docker"), \
                             patch.object(setup, "ensure_ports"), patch.object(setup, "public_ipv4", return_value=None), \
                             patch.object(setup, "dns_addresses", return_value=set()), \
+                            patch.object(setup.sys, "platform", "linux"), \
                             patch.object(setup.sys, "argv", argv), contextlib.redirect_stdout(stdout):
                         self.assertEqual(setup.main(), 0)
                     env = setup.parse_env(root.joinpath(".env").read_text())

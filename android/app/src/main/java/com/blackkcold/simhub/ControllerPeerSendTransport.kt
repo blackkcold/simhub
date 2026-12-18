@@ -28,8 +28,13 @@ internal class ControllerPeerSendTransport(private val api:ControllerSecureClien
     override fun elevate(credential:String,totp:Boolean){
         api.api("/api/v1/auth/elevate","POST",JSONObject().put(if(totp)"totp" else "adminToken",credential))
     }
-    override fun post(deviceId:String,request:JSONObject)=
-        api.api("/api/v1/devices/"+Uri.encode(deviceId)+"/commands","POST",request)
+    override fun post(deviceId:String,request:JSONObject):JSONObject {
+        // Command-backed operations use commandId as operationId so a lost
+        // acknowledgement can be reconciled by exact GET /operations/{id}.
+        val commandId=request.optString("commandId").ifBlank{request.optString("idempotencyKey")}
+        return api.api("/api/v1/devices/"+Uri.encode(deviceId)+"/commands","POST",request,
+            commandId.takeIf{it.matches(Regex("[A-Za-z0-9_.:-]{8,160}"))})
+    }
 
     override fun freeze(device:JSONObject,id:String,created:Long,expires:Long,payload:JSONObject):JSONObject {
         val peer=linkedSender(api,device.getString("id"))?:return super.freeze(device,id,created,expires,payload)
@@ -68,14 +73,32 @@ internal class ControllerPeerSendTransport(private val api:ControllerSecureClien
         // original command's authenticated cached receipt may still be useful.
         val actual=if(result.optString("route")=="RELAY_LITE"&&result.optBoolean("relayAccepted"))
             cached?:throw java.io.IOException("peer_status_pending") else result
-        if(actual.optString("state")=="unknown")return cached?.let{normalize(intent,it)}
-        return normalize(intent,actual)
+        if(actual.optString("state")=="unknown")return cached?.let{normalize(intent,mergeLocalReceipt(peerId,id,it))}
+        return normalize(intent,mergeLocalReceipt(peerId,id,actual))
     }
     override fun postIntent(intent:JSONObject):JSONObject {
         if(requiresElevation(intent))return super.postIntent(intent)
         val peerId=peer(intent)
         val payload=JSONObject(intent.getJSONObject("request").getJSONObject("peerPayload").toString())
-        return normalize(intent,PeerHubGateway.send(context,peerId,intent.getString("id"),payload))
+        val id=intent.getString("id")
+        return normalize(intent,mergeLocalReceipt(peerId,id,
+            PeerHubGateway.send(context,peerId,id,payload)))
+    }
+    /** Merge receipt/local command evidence after a status callback or duplicate send. */
+    private fun mergeLocalReceipt(peerId:String,id:String,result:JSONObject):JSONObject {
+        val merged=runCatching{PeerStore.get(context).reconcileReceipt(peerId,id)}.getOrNull()?:return result
+        val current=result.optString("state")
+        val next=merged.optString("state")
+        if(!OperationContract.isCanonical(next))return result
+        val advance=if(OperationContract.isCanonical(current)){
+            OperationContract.transitionDisposition(current,next)=="accepted"
+        }else true
+        if(!advance)return result
+        val out=JSONObject(result.toString())
+        out.put("state",next).put("receiptState",next)
+        if(merged.has("reason"))out.put("reason",merged.optString("reason"))
+        if(merged.has("commandId"))out.put("commandId",merged.optString("commandId"))
+        return out
     }
     private fun normalize(intent:JSONObject,result:JSONObject):JSONObject {
         val id=intent.getString("id")

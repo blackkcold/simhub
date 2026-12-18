@@ -33,7 +33,9 @@ public final class CryptoBox {
             if(nodeKey!=null&&nodeKey.length==32){
                 trafficKey=Arrays.copyOf(nodeKey,nodeKey.length);
                 kid=keyId(trafficKey);
-                if(!cfg.nodeKeyId().isBlank()&&!cfg.nodeKeyId().equals(kid))throw new SecurityException("Stored node key id mismatch");
+                // The stored key bytes are authoritative. Repair a stale/missing
+                // keyId mirror instead of permanently bricking cryptography.
+                if(!kid.equals(cfg.nodeKeyId()))cfg.repairNodeKeyId(kid);
             }else{
                 if(legacyMasterKey==null||legacyMasterKey.length!=32)throw new IllegalStateException("No traffic key is available");
                 trafficKey=deriveDeviceKey(legacyMasterKey,deviceId);

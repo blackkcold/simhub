@@ -182,7 +182,7 @@ class ControllerSecureClient(private val app:Context, val origin:String) {
      * the session cookie is written anywhere. Redirects are never followed, so a
      * 3xx response can never move the bearer to another host.
      */
-    fun request(path:String,method:String="GET",body:JSONObject?=null,authenticated:Boolean=false,pollToken:String?=null,signalToken:String?=null):JSONObject {
+    fun request(path:String,method:String="GET",body:JSONObject?=null,authenticated:Boolean=false,pollToken:String?=null,signalToken:String?=null,operationId:String?=null):JSONObject {
         require(path.startsWith("/api/v1/") && !path.contains("://"))
         val store=CenterTrustStore.get(app)
         val trust=store.effective()
@@ -196,6 +196,12 @@ class ControllerSecureClient(private val app:Context, val origin:String) {
         // Background polling is not user activity; idle sessions must still expire.
         if(authenticated && cookie.isNotEmpty())headers["Cookie"]=cookie
         if(authenticated && method!="GET" && csrf.isNotEmpty())headers["X-SimHub-CSRF"]=csrf
+        // Mutations carry the durable operation identity so a lost 401/network
+        // response can be reconciled by exact ID without a blind POST replay.
+        if(method!="GET" && !operationId.isNullOrBlank()){
+            require(operationId.matches(Regex("[A-Za-z0-9_.:-]{8,160}"))){"Invalid operation ID"}
+            headers["X-SimHub-Operation-Id"]=operationId
+        }
         if(body!=null)headers["Content-Type"]="application/json"
         val href=SecureHttp.targetUrl(origin,path)
         val response=SecureHttp.exchange(client,method,href,body?.toString(),headers,10,15)
@@ -302,17 +308,27 @@ class ControllerSecureClient(private val app:Context, val origin:String) {
             throw failure
         }
     }
-    fun api(path:String,method:String="GET",body:JSONObject?=null):JSONObject {
+    @JvmOverloads
+    fun api(path:String,method:String="GET",body:JSONObject?=null,operationId:String?=null):JSONObject {
+        if(method!="GET" && !operationId.isNullOrBlank())
+            require(operationId.matches(Regex("[A-Za-z0-9_.:-]{8,160}"))){"Invalid operation ID"}
         if(cookie.isEmpty())login()
-        return try{request(path,method,body,true)}
+        return try{request(path,method,body,true,operationId=operationId)}
         catch(failure:Exception){
-            // Retry reads after an expired cookie using signed reauthentication;
-            // never replay a non-idempotent SMS or enrollment mutation.
+            // Retry reads after an expired cookie using signed reauthentication.
+            // Never automatically replay a mutation: 401/lost responses first
+            // reconcile GET /api/v1/operations/{id}; an explicit retry requires
+            // a fresh /auth/elevate and the same operationId.
             if(method=="GET" && cookie.isEmpty()){
                 login()
-                request(path,method,body,true)
+                request(path,method,body,true,operationId=operationId)
             }else throw failure
         }
+    }
+    /** Exact-ID operation reconciliation is always a GET; it never repeats the mutation. */
+    fun getOperation(operationId:String):JSONObject {
+        require(operationId.matches(Regex("[A-Za-z0-9_.:-]{8,160}"))){"Invalid operation ID"}
+        return api("/api/v1/operations/"+android.net.Uri.encode(operationId))
     }
     /**
      * Signaling operation scoped by the one-time session token. The admin session is
@@ -322,6 +338,13 @@ class ControllerSecureClient(private val app:Context, val origin:String) {
         if(cookie.isEmpty())login()
         return request(path,if(body==null)"GET" else "POST",body,true,null,token)
     }
+    /**
+     * Removes the grant-bound local journals (including send-workspace and
+     * controller-operations) together with the wrapping key. A self-revoke
+     * receipt is intentionally not retained here after the grant is gone; only
+     * the caller's non-secret operationId metadata may be shown for this run.
+     * No TOTP/admin token or other credential is ever stored in the journal.
+     */
     fun localReset(){
         cookie="";csrf="";clearPending()
         prefs.edit().clear().apply()

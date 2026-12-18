@@ -143,6 +143,27 @@ public class NodeRecoveryInstrumentedTest {
             }
         }finally{db.close();}
     }
+    @Test public void pendingSmsV7UpgradeBackfillsLegacyDispatchAndProviderMarkers(){
+        Context c=InstrumentationRegistry.getInstrumentation().getTargetContext();
+        android.database.sqlite.SQLiteDatabase db=android.database.sqlite.SQLiteDatabase.create(null);
+        try{
+            db.execSQL("CREATE TABLE processed_commands(id TEXT PRIMARY KEY,state TEXT NOT NULL DEFAULT 'succeeded',command_type TEXT NOT NULL DEFAULT '',processed_at INTEGER NOT NULL)");
+            db.execSQL("CREATE TABLE pending_sms(command_id TEXT PRIMARY KEY,provider_uri TEXT NOT NULL,total_parts INTEGER NOT NULL,sent_parts INTEGER NOT NULL DEFAULT 0,delivered_parts INTEGER NOT NULL DEFAULT 0,failed INTEGER NOT NULL DEFAULT 0,event_cipher_json TEXT NOT NULL,sub_id INTEGER NOT NULL,created_at INTEGER NOT NULL)");
+            db.execSQL("INSERT INTO pending_sms VALUES('legacy-pending','content://sms/42',2,0,0,0,'{}',1,1234)");
+            LocalStore.get(c).onUpgrade(db,6,7);
+            try(android.database.Cursor row=db.rawQuery("SELECT stage,provider_inserted_at,dispatch_started_at FROM pending_sms WHERE command_id='legacy-pending'",null)){
+                assertTrue(row.moveToFirst());
+                assertEquals("dispatched",row.getString(0));
+                assertEquals(1234L,row.getLong(1));
+                assertEquals(1234L,row.getLong(2));
+            }
+            try(android.database.Cursor row=db.rawQuery("PRAGMA table_info(processed_commands)",null)){
+                boolean ack=false;
+                while(row.moveToNext())if("ack_confirmed".equals(row.getString(1)))ack=true;
+                assertTrue(ack);
+            }
+        }finally{db.close();}
+    }
     @Test public void historyRestoreAtomicallyAdmitsQueueLimitAndPreservesOtherReceipts()throws Exception{
         try(LocalStore store=new LocalStore(isolatedContext())){
             String provider="sms-provider-restore-test",other="other-restore-test";
@@ -264,5 +285,323 @@ public class NodeRecoveryInstrumentedTest {
         assertEquals("checking",RemoteOta.currentStage(c));
         try{RemoteOta.stage(c,"old-operation","installing");fail("Old worker changed replacement operation");}
         catch(IllegalStateException expected){}
+    }
+    @Test public void remoteOtaTerminalAckRecoversIdempotentlyAcrossCrashWindows()throws Exception{
+        Context c=isolatedContext();
+        LocalStore store=LocalStore.get(c);
+        String id="ota-ack-"+UUID.randomUUID();
+        assertTrue(store.claimCommand(id,"ota.install"));
+        SharedPreferences state=c.getSharedPreferences("simhub_remote_ota_v1",Context.MODE_PRIVATE);
+        long now=System.currentTimeMillis()/1000;
+        // Crash after terminal prefs commit, before LocalStore.finishCommandAndQueueAck.
+        state.edit().putString("command",id).putString("stage","failed").putString("error","update_interrupted_before_install")
+            .putLong("updatedAt",now).putBoolean("ackPending",true).putString("ackCommandId",id)
+            .putString("ackTerminalState","failed").putString("ackResult","{\"reason\":\"update_interrupted_before_install\"}")
+            .putString("ackPhase","pending").putLong("ackUpdatedAt",now).commit();
+        try{
+            RemoteOta.reconcileInstalledVersion(c);
+            assertEquals("failed",store.commandState(id));
+            int acks=0;for(JSONObject a:store.pendingCommandAcks(100))if(id.equals(a.optString("commandId"))){acks++;assertEquals("failed",a.getString("state"));}
+            assertEquals(1,acks);
+            assertEquals("queued",state.getString("ackPhase",""));
+            RemoteOta.reconcileInstalledVersion(c);
+            int duplicate=0;for(JSONObject a:store.pendingCommandAcks(100))if(id.equals(a.optString("commandId")))duplicate++;
+            assertEquals(1,duplicate);
+            // Crash after durable ACK upload confirmation, before the local marker clears.
+            store.markCommandAckSent(id,"failed");
+            assertTrue(store.isCommandAckConfirmed(id,"failed"));
+            RemoteOta.reconcileInstalledVersion(c);
+            assertFalse(state.getBoolean("ackPending",true));
+            int afterUpload=0;for(JSONObject a:store.pendingCommandAcks(100))if(id.equals(a.optString("commandId")))afterUpload++;
+            assertEquals(0,afterUpload);
+            store.finishCommandAndQueueAck(id,"failed",new JSONObject().put("reason","duplicate"));
+            int afterRepeat=0;for(JSONObject a:store.pendingCommandAcks(100))if(id.equals(a.optString("commandId")))afterRepeat++;
+            assertEquals(0,afterRepeat);
+
+            // Normal finish path persists the marker and clears it after ack upload.
+            String id2="ota-ack-normal-"+UUID.randomUUID();
+            assertTrue(store.claimCommand(id2,"ota.install"));
+            state.edit().putString("command",id2).putString("stage","downloading")
+                .putString("process","dead-process").putString("operation","op-"+id2)
+                .putInt("targetCode",Integer.MAX_VALUE).putLong("updatedAt",1)
+                .putBoolean("cancelRequested",false).commit();
+            RemoteOta.fail(c,"synthetic_failure");
+            assertEquals("failed",store.commandState(id2));
+            assertTrue(state.getBoolean("ackPending",false));
+            boolean normalAck=false;for(JSONObject a:store.pendingCommandAcks(100))if(id2.equals(a.optString("commandId")))normalAck=true;
+            assertTrue(normalAck);
+            store.markCommandAckSent(id2,"failed");
+            RemoteOta.onCommandAckUploaded(c,id2,"failed");
+            assertFalse(state.getBoolean("ackPending",true));
+            store.getWritableDatabase().delete("processed_commands","id=?",new String[]{id2});
+            store.getWritableDatabase().delete("command_acks","command_id=?",new String[]{id2});
+        }finally{
+            store.getWritableDatabase().delete("processed_commands","id=?",new String[]{id});
+            store.getWritableDatabase().delete("command_acks","command_id=?",new String[]{id});
+        }
+    }
+    @Test public void nodeKeyRotationIsDurableAndStaleClaimsRecoverWithEvidence()throws Exception{
+        Context c=isolatedContext();
+        LocalStore store=LocalStore.get(c);
+        AgentConfig cfg=new AgentConfig(c);
+        byte[] oldKey=new byte[32];oldKey[0]=21;
+        String oldKid=CryptoBox.keyId(oldKey);
+        cfg.setNodeEnrollment("https://relay.example.invalid","dev-"+UUID.randomUUID(),"synthetic","old-token",oldKid,oldKey);
+        // A stale/tampered keyId mirror must never brick CryptoBox.
+        c.getSharedPreferences("simhub_config",Context.MODE_PRIVATE).edit().putString("node_key_id","tampered-kid").commit();
+        CryptoBox repaired=new CryptoBox(c);
+        assertEquals(oldKid,repaired.keyId());
+        assertEquals(oldKid,cfg.nodeKeyId());
+        byte[] newKey=new byte[32];newKey[0]=22;
+        String newKid=CryptoBox.keyId(newKey);
+        String cmd1="rotate-pre-"+UUID.randomUUID();
+        String cmd2="rotate-post-"+UUID.randomUUID();
+        String cmd3="rotate-missing-"+UUID.randomUUID();
+        try{
+            assertTrue(store.claimCommand(cmd1,"node.rotate_key"));
+            store.getWritableDatabase().execSQL("UPDATE processed_commands SET processed_at=1 WHERE id=?",new Object[]{cmd1});
+            store.recordNodeKeyRotationPrepared(cmd1,newKid,oldKid);
+            store.recoverStaleClaims(c);
+            assertEquals("failed",store.commandState(cmd1));
+            JSONObject ev1=store.nodeKeyRotationEvidence(cmd1);
+            assertNotNull(ev1);assertEquals("interrupted_before_apply",ev1.getString("error"));
+            assertEquals(newKid,ev1.getString("targetKeyId"));
+            boolean ack1=false;for(JSONObject a:store.pendingCommandAcks(100))if(cmd1.equals(a.optString("commandId"))){ack1=true;assertEquals("failed",a.getString("state"));}
+            assertTrue(ack1);
+            assertEquals(oldKid,cfg.nodeKeyId());
+            assertTrue(store.claimCommand(cmd2,"node.rotate_key"));
+            store.getWritableDatabase().execSQL("UPDATE processed_commands SET processed_at=1 WHERE id=?",new Object[]{cmd2});
+            store.recordNodeKeyRotationPrepared(cmd2,newKid,oldKid);
+            cfg.rotateNodeKey(newKid,newKey);
+            store.recoverStaleClaims(c);
+            assertEquals("succeeded",store.commandState(cmd2));
+            JSONObject ev2=store.nodeKeyRotationEvidence(cmd2);
+            assertNotNull(ev2);assertEquals("recovered_after_restart",ev2.getString("error"));
+            boolean ack2=false;for(JSONObject a:store.pendingCommandAcks(100))if(cmd2.equals(a.optString("commandId"))){ack2=true;assertEquals("succeeded",a.getString("state"));assertEquals(newKid,a.getJSONObject("result").optString("keyId"));}
+            assertTrue(ack2);
+            assertTrue(store.claimCommand(cmd3,"node.rotate_key"));
+            store.getWritableDatabase().execSQL("UPDATE processed_commands SET processed_at=1 WHERE id=?",new Object[]{cmd3});
+            store.recoverStaleClaims(c);
+            assertEquals("failed",store.commandState(cmd3));
+            JSONObject ev3=store.nodeKeyRotationEvidence(cmd3);
+            assertNull(ev3);
+            boolean ack3=false;for(JSONObject a:store.pendingCommandAcks(100))if(cmd3.equals(a.optString("commandId"))){ack3=true;assertEquals("failed",a.getString("state"));}
+            assertTrue(ack3);
+        }finally{
+            for(String id:new String[]{cmd1,cmd2,cmd3}){
+                store.getWritableDatabase().delete("processed_commands","id=?",new String[]{id});
+                store.getWritableDatabase().delete("command_acks","command_id=?",new String[]{id});
+            }
+            store.getWritableDatabase().delete("node_key_rotations","command_id=?",new String[]{cmd1});
+            store.getWritableDatabase().delete("node_key_rotations","command_id=?",new String[]{cmd2});
+        }
+    }
+    @Test public void pendingSmsStagingConditionalSentAndReconcilerAdvancesRows()throws Exception{
+        Context c=isolatedContext();
+        LocalStore store=LocalStore.get(c);
+        byte[] key=new byte[32];key[0]=31;
+        AgentConfig cfg=new AgentConfig(c);
+        cfg.setNodeEnrollment("https://relay.example.invalid","dev-"+UUID.randomUUID(),"synthetic",
+            "synthetic-token-1234567890123456789012345678901234567890",CryptoBox.keyId(key),key);
+        JSONObject payload=new JSONObject().put("direction","out").put("recipient","+10000000000")
+            .put("body","synthetic body").put("occurredAt",100).put("subscriptionId",-1);
+        String id0="sms-cond-"+UUID.randomUUID();
+        String id1="sms-sent-"+UUID.randomUUID();
+        String id2="sms-fail-"+UUID.randomUUID();
+        String id3="sms-unknown-"+UUID.randomUUID();
+        String id4="sms-predispatch-"+UUID.randomUUID();
+        String id5="sms-expire-"+UUID.randomUUID();
+        String[] ids={id0,id1,id2,id3,id4,id5};
+        long now=System.currentTimeMillis()/1000;
+        try{
+            store.beginPendingSms(id0,"",1,PendingSmsCrypto.encrypt(c,payload),-1);
+            store.markPendingProviderInserted(id0,"",null);
+            store.markPendingDispatchStarted(id0);
+            LocalStore.PendingStatus st0=store.recordSentPart(id0,0,true,0);
+            assertEquals(1,st0.sentOk);assertEquals(0,st0.sentFail);
+            st0=store.recordSentPart(id0,0,false,-1);
+            assertEquals(1,st0.sentOk);assertEquals(0,st0.sentFail);
+            store.removePendingSms(id0);
+
+            assertTrue(store.claimCommand(id1,"sms.send"));
+            store.beginPendingSms(id1,"",2,PendingSmsCrypto.encrypt(c,payload),-1);
+            store.markPendingDispatchStarted(id1);
+            store.recordSentPart(id1,0,true,0);store.recordSentPart(id1,1,true,0);
+            PendingSmsReconciler.reconcile(c,store,now+5,3600);
+            assertEquals("sent",store.commandState(id1));
+            assertTrue(store.hasSeenEvent("sms-command-"+id1+"-sent"));
+            assertTrue(store.hasPendingSms(id1));
+            store.recordDeliveredPart(id1,0,true,0);store.recordDeliveredPart(id1,1,true,0);
+            PendingSmsReconciler.reconcile(c,store,now+5,3600);
+            assertEquals("delivered",store.commandState(id1));
+            assertTrue(store.hasSeenEvent("sms-command-"+id1+"-delivered"));
+            assertFalse(store.hasPendingSms(id1));
+
+            assertTrue(store.claimCommand(id2,"sms.send"));
+            store.beginPendingSms(id2,"",1,PendingSmsCrypto.encrypt(c,payload),-1);
+            store.markPendingDispatchStarted(id2);
+            store.recordSentPart(id2,0,false,2);
+            PendingSmsReconciler.reconcile(c,store,now+5,3600);
+            assertEquals("failed",store.commandState(id2));
+            assertTrue(store.hasSeenEvent("sms-command-"+id2+"-failed"));
+            assertFalse(store.hasPendingSms(id2));
+
+            assertTrue(store.claimCommand(id3,"sms.send"));
+            store.beginPendingSms(id3,"",1,PendingSmsCrypto.encrypt(c,payload),-1);
+            store.markPendingDispatchStarted(id3);
+            store.getWritableDatabase().execSQL("UPDATE pending_sms SET created_at=created_at-10000, dispatch_started_at=dispatch_started_at-10000 WHERE command_id=?",new Object[]{id3});
+            PendingSmsReconciler.reconcile(c,store,now+5,3600);
+            assertEquals("outcome_unknown",store.commandState(id3));
+            assertFalse(store.hasPendingSms(id3));
+
+            assertTrue(store.claimCommand(id4,"sms.send"));
+            store.beginPendingSms(id4,"",1,PendingSmsCrypto.encrypt(c,payload),-1);
+            store.getWritableDatabase().execSQL("UPDATE pending_sms SET created_at=created_at-1000 WHERE command_id=?",new Object[]{id4});
+            PendingSmsReconciler.reconcile(c,store,now+5,3600);
+            assertEquals("failed",store.commandState(id4));
+            JSONObject ack4=null;for(JSONObject a:store.pendingCommandAcks(100))if(id4.equals(a.optString("commandId")))ack4=a;
+            assertNotNull(ack4);assertEquals("dispatch_not_started",ack4.getJSONObject("result").optString("reason"));
+            assertFalse(store.hasPendingSms(id4));
+
+            store.beginPendingSms(id5,"",1,PendingSmsCrypto.encrypt(c,payload),-1);
+            store.markPendingDispatchStarted(id5);
+            store.recordSentPart(id5,0,true,0);
+            store.getWritableDatabase().execSQL("UPDATE pending_sms SET created_at=created_at-10000 WHERE command_id=?",new Object[]{id5});
+            assertTrue(store.expireStalePendingSms(0).contains(id5));
+            assertTrue(store.hasPendingSms(id5));
+        }finally{
+            for(String id:ids)store.removePendingSms(id);
+            for(String id:new String[]{id1,id2,id3,id4}){
+                store.getWritableDatabase().delete("processed_commands","id=?",new String[]{id});
+                store.getWritableDatabase().delete("command_acks","command_id=?",new String[]{id});
+            }
+            for(String suffix:new String[]{"-sent","-failed","-delivered"}){
+                store.getWritableDatabase().delete("events","id=?",new String[]{"sms-command-"+id1+suffix});
+            }
+            store.getWritableDatabase().delete("events","id=?",new String[]{"sms-command-"+id2+"-failed"});
+        }
+    }
+    @Test public void enrollmentResetJournalResumesFromEveryCrashPointAndKeepsLocalEvidence()throws Exception{
+        int steps=EnrollmentManager.resetStepCount();
+        assertTrue(steps>=7);
+        for(int k=0;k<=steps;k++){
+            Context c=isolatedContext();
+            AgentConfig cfg=new AgentConfig(c);
+            byte[] key=new byte[32];key[0]=7;
+            cfg.setNodeEnrollment("https://relay.example.invalid","dev-"+UUID.randomUUID(),"synthetic",
+                "synthetic-token-1234567890123456789012345678901234567890",CryptoBox.keyId(key),key);
+            LocalStore store=LocalStore.get(c);
+            JSONObject payload=new JSONObject().put("direction","out").put("recipient","+10000000000")
+                .put("body","preserved local body").put("occurredAt",100).put("subscriptionId",-1);
+            String relayId="relay-sms-"+UUID.randomUUID();
+            String localId="local-"+UUID.randomUUID();
+            String p2pId="p2p-"+UUID.randomUUID();
+            store.beginPendingSms(relayId,"",1,PendingSmsCrypto.encrypt(c,payload),-1);
+            store.beginPendingSms(localId,"",1,PendingSmsCrypto.encrypt(c,payload),-1);
+            store.beginPendingSms(p2pId,"",1,PendingSmsCrypto.encrypt(c,payload),-1);
+            assertTrue(store.claimCommand(relayId,"sms.send"));
+            String resetId=EnrollmentResetJournal.beginIfNeeded(c,"crash-test");
+            EnrollmentManager.runResetStepsUpTo(c,resetId,k,true,false);
+            assertTrue("journal must stay active after crash point "+k,EnrollmentResetJournal.isActive(c));
+            assertTrue(EnrollmentManager.resumePendingReset(c));
+            assertFalse(EnrollmentResetJournal.isActive(c));
+            assertFalse(new AgentConfig(c).isEnrolled());
+            assertNull(new AgentConfig(c).nodeKey());
+            assertNull(new AgentConfig(c).deviceToken());
+            assertFalse(store.hasPendingSms(relayId));
+            assertTrue(store.hasPendingSms(localId));
+            assertTrue(store.hasPendingSms(p2pId));
+            JSONObject tombstones=EnrollmentResetJournal.tombstones(c);
+            assertTrue(tombstones.optInt("pendingSms",0)>0);
+            assertTrue(tombstones.optInt("relayCommands",0)>0);
+            List<JSONObject> rows=store.outcomeTombstones(50);
+            assertFalse(rows.isEmpty());
+            String evidence=c.getSharedPreferences(EnrollmentResetJournal.PREF,Context.MODE_PRIVATE).getAll().toString()+" "+rows.toString();
+            assertFalse(evidence.contains("preserved local body"));
+            assertFalse(evidence.contains("+10000000000"));
+            assertFalse(evidence.contains("synthetic-token"));
+            store.removePendingSms(localId);
+            store.removePendingSms(p2pId);
+        }
+    }
+    @Test public void localUpdateJournalPersistsAndReconcilesIndependently()throws Exception{
+        Context c=isolatedContext();
+        String sha="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        int installed=RemoteOta.installedVersionCode(c);
+        assertTrue(installed>0);
+        JSONObject metadata=new JSONObject().put("versionCode",installed+1).put("versionName","9.9.9").put("sha256",sha);
+        String op=LocalUpdateJournal.begin(c,metadata);
+        assertTrue(LocalUpdateJournal.isActive(c));
+        assertEquals(op,LocalUpdateJournal.operationId(c));
+        assertEquals("9.9.9",LocalUpdateJournal.targetVersion(c));
+        assertEquals(sha,LocalUpdateJournal.targetSha256(c));
+        LocalUpdateJournal.stage(c,op,"downloading");
+        LocalUpdateJournal.setSession(c,op,42);
+        assertEquals(42,LocalUpdateJournal.sessionId(c));
+        c.getSharedPreferences(LocalUpdateJournal.PREF,Context.MODE_PRIVATE).edit().putString("process","dead-process").commit();
+        LocalUpdateJournal.reconcile(c);
+        assertFalse(LocalUpdateJournal.isActive(c));
+        assertEquals("failed",LocalUpdateJournal.currentStage(c));
+        assertEquals("update_interrupted_before_install",LocalUpdateJournal.error(c));
+
+        JSONObject matching=new JSONObject().put("versionCode",installed).put("versionName","9.9.8").put("sha256",sha);
+        String op2=LocalUpdateJournal.begin(c,matching);
+        LocalUpdateJournal.stage(c,op2,"installing");
+        c.getSharedPreferences(LocalUpdateJournal.PREF,Context.MODE_PRIVATE).edit().putString("process","dead-process").putInt("sessionId",77).commit();
+        LocalUpdateJournal.reconcile(c);
+        assertFalse(LocalUpdateJournal.isActive(c));
+        assertEquals("succeeded",LocalUpdateJournal.currentStage(c));
+
+        JSONObject failing=new JSONObject().put("versionCode",installed+2).put("versionName","9.9.7").put("sha256",sha);
+        String op3=LocalUpdateJournal.begin(c,failing);
+        LocalUpdateJournal.stage(c,op3,"installing");
+        LocalUpdateJournal.setSession(c,op3,88);
+        android.content.Intent failIntent=new android.content.Intent("com.blackkcold.simhub.UPDATE_STATUS")
+            .putExtra(android.content.pm.PackageInstaller.EXTRA_STATUS,android.content.pm.PackageInstaller.STATUS_FAILURE)
+            .putExtra("sessionId",88).putExtra("remoteOta",false).putExtra("localOperation",op3);
+        new UpdateInstallReceiver().onReceive(c,failIntent);
+        assertFalse(LocalUpdateJournal.isActive(c));
+        assertEquals("failed",LocalUpdateJournal.currentStage(c));
+        assertEquals("installer_status_"+android.content.pm.PackageInstaller.STATUS_FAILURE,LocalUpdateJournal.error(c));
+        SharedPreferences remote=c.getSharedPreferences("simhub_remote_ota_v1",Context.MODE_PRIVATE);
+        assertFalse(remote.contains("command"));
+        assertFalse(remote.contains("ackPending"));
+
+        JSONObject newer=new JSONObject().put("versionCode",installed+3).put("versionName","9.9.6").put("sha256",sha);
+        String op4=LocalUpdateJournal.begin(c,newer);
+        LocalUpdateJournal.stage(c,op4,"installing");
+        LocalUpdateJournal.setSession(c,op4,99);
+        android.content.Intent oldIntent=new android.content.Intent("com.blackkcold.simhub.UPDATE_STATUS")
+            .putExtra(android.content.pm.PackageInstaller.EXTRA_STATUS,android.content.pm.PackageInstaller.STATUS_FAILURE)
+            .putExtra("sessionId",88).putExtra("remoteOta",false).putExtra("localOperation",op3);
+        new UpdateInstallReceiver().onReceive(c,oldIntent);
+        assertTrue(LocalUpdateJournal.isActive(c));
+        assertEquals("installing",LocalUpdateJournal.currentStage(c));
+        LocalUpdateJournal.fail(c,op4,"test_cleanup");
+    }
+    @Test public void tokenRotationEvidenceIsMetadataOnlyAndRecordsOutcomes()throws Exception{
+        Context c=isolatedContext();
+        AgentConfig config=rotationPending(c);
+        assertEquals("staged",config.tokenRotationLastResult());
+        assertEquals(1,config.pendingTokenExpiresAt());
+        assertTrue(config.tokenRotationStagedAt()>0);
+        SharedPreferences raw=c.getSharedPreferences("simhub_config",Context.MODE_PRIVATE);
+        for(java.util.Map.Entry<String,?> entry:raw.getAll().entrySet())
+            assertFalse(String.valueOf(entry.getValue()).contains("candidate-token"));
+        ApiClient client=new ApiClient(c,(method,path,body,token)->{
+            if("candidate-token".equals(token))throw new ApiClient.ApiFailure(401,"unauthorized","synthetic rejection",0);
+            return new JSONObject().put("resetRequired",false);
+        });
+        assertFalse(client.recoverPendingDeviceToken());
+        assertFalse(config.tokenRotationPending());
+        assertEquals("discarded_after_verification",config.tokenRotationLastResult());
+        assertNull(config.pendingDeviceToken());
+        assertTrue(config.tokenRotationLastResultAt()>0);
+        AgentConfig again=new AgentConfig(c);
+        again.stageDeviceToken("candidate-two",2);
+        ApiClient commitClient=new ApiClient(c,(method,path,body,token)->new JSONObject().put("tokenIssuedAt",4321));
+        assertFalse(commitClient.recoverPendingDeviceToken());
+        assertEquals(4321,again.tokenIssuedAt());
+        assertEquals("committed",again.tokenRotationLastResult());
     }
 }

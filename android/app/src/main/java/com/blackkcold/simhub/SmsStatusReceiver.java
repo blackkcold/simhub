@@ -24,6 +24,7 @@ public final class SmsStatusReceiver extends BroadcastReceiver {
     private void handle(Context c,Intent i,int resultCode){
         String id=i.getStringExtra("command_id");if(id==null)return;
         int partIndex=i.getIntExtra("part_index",-1);
+        synchronized(NodeSideEffectLock.LOCK){
         try{
             LocalStore store=LocalStore.get(c);
             if(ACTION_SENT.equals(i.getAction())){
@@ -72,6 +73,7 @@ public final class SmsStatusReceiver extends BroadcastReceiver {
                 }
             }
         }catch(Exception error){AppLogger.e(c,"SmsStatus","SMS status processing failed",error);SyncJobService.scheduleNow(c);}
+        }
     }
     @SuppressWarnings("deprecation")
     private static SmsDeliveryPolicy.Result deliveryReport(Intent intent,int resultCode){
@@ -93,11 +95,11 @@ public final class SmsStatusReceiver extends BroadcastReceiver {
             return SmsDeliveryPolicy.Result.UNKNOWN;
         }
     }
-    private static long providerId(String value){
+    static long providerId(String value){
         if(value==null||value.isBlank())return -1L;
         try{return ContentUris.parseId(Uri.parse(value));}catch(Exception invalid){return -1L;}
     }
-    private static String eventId(long providerId,String commandId,String stage){
+    static String eventId(long providerId,String commandId,String stage){
         return providerId>=0?"sms-provider-"+providerId+"-"+stage:"sms-command-"+commandId+"-"+stage;
     }
 }

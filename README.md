@@ -12,7 +12,7 @@ Multi-SIM messaging · OTP extraction · Encrypted relay · Web / PWA controller
 
 [![CI](https://github.com/blackkcold/simhub/actions/workflows/ci.yml/badge.svg)](https://github.com/blackkcold/simhub/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/blackkcold/simhub)](https://github.com/blackkcold/simhub/releases/latest)
-[![License: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-blue)](LICENSE)
+[![MITNC](https://img.shields.io/badge/license-MITNC--1.0-blue)](LICENSE)
 
 Android uses **one native Material 3 shell** for SIM Node and Management Center, with distinct role themes, adaptive navigation and on-device end-to-end decryption.
 
@@ -135,8 +135,4 @@ No voice calls, complete MMS/RCS media support or privileged default-data-SIM sw
 
 ## Documentation
 
-[Quick deployment](docs/QUICKSTART.zh-CN.md) · [Installation](docs/INSTALLATION.md) · [Android setup](docs/ANDROID_SETUP.md) · [Security](docs/SECURITY_ARCHITECTURE.md) · [Shared SMS](docs/SHARED_SMS.md) · [Architecture](docs/ARCHITECTURE.md) · [License](LICENSE)
-
-## License
-
-The copyright-holder-controlled project source is available under [MITNC-1.0](LICENSE) (`LicenseRef-MITNC-1.0`), a source-available MIT-style license with an Anthropic exclusion. It is not an OSI-approved open-source license. Prior copies and published releases obtained under MIT retain their existing grants. Third-party code, including vendored QRCode.js and independently licensed components, remains under its own license; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+[Quick deployment](docs/QUICKSTART.zh-CN.md) · [Installation](docs/INSTALLATION.md) · [Android setup](docs/ANDROID_SETUP.md) · [Security](docs/SECURITY_ARCHITECTURE.md) · [Shared SMS](docs/SHARED_SMS.md) · [Architecture](docs/ARCHITECTURE.md) · [MITNC-1.0](LICENSE) · source-available

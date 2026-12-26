@@ -12,7 +12,7 @@ Multi-SIM messaging · OTP extraction · Encrypted relay · Web / PWA controller
 
 [![CI](https://github.com/blackkcold/simhub/actions/workflows/ci.yml/badge.svg)](https://github.com/blackkcold/simhub/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/blackkcold/simhub)](https://github.com/blackkcold/simhub/releases/latest)
-[![License](https://img.shields.io/github/license/blackkcold/simhub)](LICENSE)
+[![MITNC](https://img.shields.io/badge/license-MITNC--1.0-blue)](LICENSE)
 
 Android uses **one native Material 3 shell** for SIM Node and Management Center, with distinct role themes, adaptive navigation and on-device end-to-end decryption.
 
@@ -135,4 +135,4 @@ No voice calls, complete MMS/RCS media support or privileged default-data-SIM sw
 
 ## Documentation
 
-[Quick deployment](docs/QUICKSTART.zh-CN.md) · [Installation](docs/INSTALLATION.md) · [Android setup](docs/ANDROID_SETUP.md) · [Security](docs/SECURITY_ARCHITECTURE.md) · [Shared SMS](docs/SHARED_SMS.md) · [Architecture](docs/ARCHITECTURE.md) · [License](LICENSE)
+[Quick deployment](docs/QUICKSTART.zh-CN.md) · [Installation](docs/INSTALLATION.md) · [Android setup](docs/ANDROID_SETUP.md) · [Security](docs/SECURITY_ARCHITECTURE.md) · [Shared SMS](docs/SHARED_SMS.md) · [Architecture](docs/ARCHITECTURE.md) · [MITNC-1.0](LICENSE) · source-available

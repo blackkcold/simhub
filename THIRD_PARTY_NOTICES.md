@@ -1,6 +1,6 @@
 # Third-party notices
 
-SIM Hub application source is MIT licensed.
+SIM Hub copyright-holder-controlled application source is licensed under MITNC-1.0 (see LICENSE). This does not alter prior MIT grants or the independent licenses of third-party code and dependencies. The vendored QRCode.js below is expressly excluded from the project's license migration.
 
 The Android application uses Android platform APIs and is built with the Android Gradle Plugin. Android/OpenJDK trademarks and platform components remain subject to their respective licenses.
 

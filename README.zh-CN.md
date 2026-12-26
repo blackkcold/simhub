@@ -160,4 +160,8 @@ Relay 无法读取短信和 Vault 明文；Passkey 用于认证，不代替 Vaul
 
 ## 文档
 
-[一键部署](docs/QUICKSTART.zh-CN.md) · [完整安装](docs/INSTALLATION.md) · [Android 设置](docs/ANDROID_SETUP.md) · [安全设计](docs/SECURITY_ARCHITECTURE.md) · [共享短信](docs/SHARED_SMS.md) · [架构与协议](docs/ARCHITECTURE.md) · [开源协议](LICENSE)
+[一键部署](docs/QUICKSTART.zh-CN.md) · [完整安装](docs/INSTALLATION.md) · [Android 设置](docs/ANDROID_SETUP.md) · [安全设计](docs/SECURITY_ARCHITECTURE.md) · [共享短信](docs/SHARED_SMS.md) · [架构与协议](docs/ARCHITECTURE.md) · [许可协议](LICENSE)
+
+## 许可证
+
+本项目有权重新授权的自有源码采用 [MITNC-1.0](LICENSE)（`LicenseRef-MITNC-1.0`），为排除 Anthropic 的 MIT 风格源码公开许可，并非 OSI 认可的开源许可证。此前按 MIT 获得的副本与已发布版本仍保留既有授权。第三方代码（含内置 QRCode.js）与独立授权组件继续沿用各自许可证，详见 [第三方声明](THIRD_PARTY_NOTICES.md)。

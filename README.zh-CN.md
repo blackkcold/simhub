@@ -4,13 +4,9 @@
 
 # SIM Hub
 
-## Stable / Dev 双发布线
+**自建 Android 短信网关与多 SIM 管理中心。**
 
-Stable 稳定版保留现有正式 APK、Relay 和签名更新通道；Dev 测试版使用独立 Android 包名与 Docker 部署环境，允许实验性 P2P 功能，稳定版不包含该功能。详见[双发布线部署与更新手册](docs/RELEASE_CHANNELS.md)。
-
-**将 Android 手机与受支持的蜂窝 Modem 变成私有、自托管的短信和 SIM 管理中心。**
-
-多 SIM 收发短信 · 验证码提取 · 加密中继 · Web / PWA 管理
+把闲置安卓手机或受支持的 Linux 蜂窝 Modem 用作私有短信中继，在浏览器、PWA 或原生 Android 管理端查看短信、识别可访问的验证码、管理 SIM 来源。端到端加密，自己托管服务器。
 
 [**简体中文**](README.zh-CN.md) · [English](README.md)
 
@@ -21,6 +17,16 @@ Stable 稳定版保留现有正式 APK、Relay 和签名更新通道；Dev 测�
 **[Stable 稳定版：APK + 服务器](https://github.com/blackkcold/simhub/releases/latest)** · **[Dev 测试版：APK + 服务器](https://github.com/blackkcold/simhub/releases)** · [双发布线部署指南](docs/RELEASE_CHANNELS.md) · [安装说明](docs/INSTALLATION.md)
 
 </div>
+
+## 适用场景
+
+- **备用安卓机、多张 SIM/eSIM：** 在自己的设备保留有权使用的号码，集中查看系统允许访问的短信，按设备和 SIM 标记查找。
+- **远程短信查看与回复：** 通过 HTTPS 网页/PWA 在其他设备本地解密，按权限配对管理终端；回复须符合短信工作模式与所选 SIM 的发送条件。
+- **Linux 蜂窝 Modem：** 使用受支持的实体调制解调器替代 Android 节点，见[部署与设备注册](docs/INSTALLATION.md#7-enroll-a-linux--dji-modem-node)。
+
+先按[一键初始化与部署](docs/QUICKSTART.zh-CN.md)配置 Linux Relay，再进行 [Android 节点设置](docs/ANDROID_SETUP.md)。安卓 SIM 节点需 Android 10+ 及系统允许的短信权限；管理终端无需自己的 SIM 卡。不提供语音通话或绕过受保护验证码限制；离线与厂商限制仍可能影响短信同步时效。
+
+Stable 保留正式 APK、Relay 和签名更新通道；Dev 独立 Android 包名与 Docker 部署，允许实验性 P2P，Stable 不包含该功能。详见[双发布线部署与更新手册](docs/RELEASE_CHANNELS.md)。
 
 ## 界面预览
 

@@ -6,7 +6,7 @@
 
 **Self-hosted Android SMS gateway and multi-SIM manager.**
 
-Turn a spare Android phone or supported Linux cellular modem into your personal SMS relay. Manage conversations, accessible OTPs and SIM identities in a browser, PWA or native Android controller with end-to-end encryption.
+Use your own Android phone or supported Linux modem as a private SMS relay. Manage SIM identities and accessible SMS/OTPs on Web/PWA or Android with end-to-end encryption.
 
 [简体中文](README.zh-CN.md) · **English**
 
@@ -14,23 +14,21 @@ Turn a spare Android phone or supported Linux cellular modem into your personal 
 [![Release](https://img.shields.io/github/v/release/blackkcold/simhub)](https://github.com/blackkcold/simhub/releases/latest)
 [![MITNC](https://img.shields.io/badge/license-MITNC--1.0-blue)](LICENSE)
 
-Android uses **one native Material 3 shell** for SIM Node and Management Center, with distinct role themes, adaptive navigation and on-device end-to-end decryption.
-
 [Stable APK + Server](https://github.com/blackkcold/simhub/releases/latest) · [Dev releases](https://github.com/blackkcold/simhub/releases) · [Install the relay](docs/INSTALLATION.md) · [Enroll Android](docs/ANDROID_SETUP.md)
 
 </div>
 
-## Who is SIM Hub for?
+## Use cases
 
-- **Spare phone, multiple SIMs:** Keep authorized local SIMs/eSIMs in your own Android device; read their available SMS in one private conversation workspace with clear device/SIM labels.
-- **Remote SMS access:** Open the HTTPS Web/PWA controller from another device and decrypt locally. Pair approved readers and reply only when the selected SIM and its message mode permit sending.
-- **Self-hosted cellular modem:** Enroll a supported modem on Linux instead of an Android device. Follow the [modem setup guide](docs/INSTALLATION.md#7-enroll-a-linux--dji-modem-node).
+- **Spare phone, multiple SIMs:** Read accessible SMS/OTP with source SIM labels.
+- **Remote access:** Decrypt on approved Web/PWA or Android controllers; send only in supported modes.
+- **Linux modem:** Enroll a supported modem using [installation](docs/INSTALLATION.md) §7.
 
-Start with a Linux relay and [Android setup](docs/ANDROID_SETUP.md); the Android node requires Android 10+ and suitable SMS permissions. A controller does not require its own SIM. SIM Hub is not a voice-call service or an OTP bypass; protected SMS and offline/OEM restrictions still apply. See [SMS modes](#sms-modes-and-response-time) and [security boundaries](#security-and-boundaries).
+Android 10+ nodes need SMS permissions; controllers need no SIM. No OTP bypass.
 
 ## Interface previews
 
-**Web / PWA · Conversations and direct replies**
+**Web / PWA · Conversations and replies**
 
 ![Desktop SMS conversations and reply composer preview](docs/assets/ui-desktop.svg)
 
@@ -60,15 +58,15 @@ Start with a Linux relay and [Android setup](docs/ANDROID_SETUP.md); the Android
 
 ![Illustrative unfolded Android conversation view](docs/assets/ui-android-fold.svg)
 
-<sub>Updated vector UI previews are based on the current Web/PWA and native Android layouts, with synthetic data; they are not live screenshots.</sub>
+<sub>Vector previews depict current Web/PWA and native Android layouts with synthetic data, not live screenshots.</sub>
 
 ## Native Android experience
 
-Use SIM Hub as a **SIM Node**, **Management Center**, or both. A native Material 3 shell offers adaptive navigation, separate role themes, paged messages and encrypted device management; browser authentication stays in the trusted system browser.
+Use SIM Hub as a **SIM Node**, **Management Center**, or both: adaptive Material 3 navigation, role themes, paged messages and encrypted device management. Authentication stays in the system browser.
 
-**SIM Node settings:** Five compact native categories, adaptive foldable layout and on-demand diagnostics.
+**SIM Node settings:** Five categories, foldable layout and on-demand diagnostics.
 
-**Same-phone approval:** Scan the QR or import a trusted HTTPS address, authenticate in the **system browser**, unlock the existing Vault and verify the fingerprint. Native access uses a Keystore signing identity. Browser WebAuthn and optional biometric app locking do not provide hardware-authenticated Vault decryption.
+**Same-phone approval:** Scan QR or import a trusted HTTPS address, authenticate in the system browser, unlock the Vault and verify the fingerprint. Native access uses a Keystore signing identity. WebAuthn/biometric app locking do not provide hardware-authenticated Vault decryption.
 
 ## Features
 
@@ -108,9 +106,9 @@ cd simhub
 python3 scripts/setup.py --admin-domain admin.example.com --node-domain node.example.com
 ```
 
-The installer checks DNS / Docker / ports, creates the Admin Token, TOTP and owner-only `.env`, then starts Relay and Caddy HTTPS. **You must create DNS records at your provider.** For an existing Nginx / Caddy / Traefik proxy, add `--mode external` and configure dual-host TLS routing yourself.
+The installer checks DNS/Docker/ports, creates Admin Token, TOTP and owner-only `.env`, and starts Relay/Caddy HTTPS. **Create DNS records at your provider.** For an existing Nginx/Caddy/Traefik proxy use `--mode external` and configure dual-host TLS yourself.
 
-Open the management URL, log in, initialize the single encrypted Global Vault once (or unlock it with the existing Vault password), then install the signed Android APK, enroll by QR/code and grant SMS receive/read/send permissions. Keeping the built-in Messages app as default is supported; switching to SIM Hub as the default SMS handler is optional.
+Open the management URL, log in, initialize the encrypted Global Vault once (or unlock with its password), install the signed APK, enroll by QR/code and grant SMS permissions. Keep system Messages as default, or optionally switch to SIM Hub as default SMS handler.
 
 **Stable / Dev:** [Release channel guide](docs/RELEASE_CHANNELS.md).
 
@@ -133,7 +131,7 @@ Open the management URL, log in, initialize the single encrypted Global Vault on
 
 Outgoing messages bind to a stable device, SIM Channel ID and Revision, never an assumed current SIM. Android 17 may delay protected OTPs for non-exempt non-default SMS apps by about three hours; Shizuku/CDM cannot override that rule.
 
-Manual **Refresh device status** and **Check commands & sync SMS** directly contact Relay without waiting for routine energy maintenance. When foreground Relay is enabled, lightweight long-polling reacts promptly to remote work; Doze, offline/force-stopped phones and OEM policy still prevent guaranteed instant delivery. Server revocation and the device's local reset acknowledgement are distinct; original phone SMS remain intact.
+Manual **Refresh device status** and **Check commands & sync SMS** contact Relay immediately. Foreground long-polling reacts to remote work; Doze, offline/force-stopped phones and OEM policy preclude guaranteed instant delivery. Server revocation and device reset acknowledgement are distinct; original phone SMS remain intact.
 
 ## Security and boundaries
 

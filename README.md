@@ -4,9 +4,9 @@
 
 # SIM Hub
 
-**Turn Android phones and supported cellular modems into a private, self-hosted SMS and SIM hub.**
+**Self-hosted Android SMS gateway and multi-SIM manager.**
 
-Multi-SIM messaging · OTP extraction · Encrypted relay · Web / PWA controller
+Turn a spare Android phone or supported Linux cellular modem into your personal SMS relay. Manage conversations, accessible OTPs and SIM identities in a browser, PWA or native Android controller with end-to-end encryption.
 
 [简体中文](README.zh-CN.md) · **English**
 
@@ -16,9 +16,17 @@ Multi-SIM messaging · OTP extraction · Encrypted relay · Web / PWA controller
 
 Android uses **one native Material 3 shell** for SIM Node and Management Center, with distinct role themes, adaptive navigation and on-device end-to-end decryption.
 
-[Stable APK/Server](https://github.com/blackkcold/simhub/releases/latest) · [Dev APK/Server](https://github.com/blackkcold/simhub/releases)
+[Stable APK + Server](https://github.com/blackkcold/simhub/releases/latest) · [Dev releases](https://github.com/blackkcold/simhub/releases) · [Install the relay](docs/INSTALLATION.md) · [Enroll Android](docs/ANDROID_SETUP.md)
 
 </div>
+
+## Who is SIM Hub for?
+
+- **Spare phone, multiple SIMs:** Keep authorized local SIMs/eSIMs in your own Android device; read their available SMS in one private conversation workspace with clear device/SIM labels.
+- **Remote SMS access:** Open the HTTPS Web/PWA controller from another device and decrypt locally. Pair approved readers and reply only when the selected SIM and its message mode permit sending.
+- **Self-hosted cellular modem:** Enroll a supported modem on Linux instead of an Android device. Follow the [modem setup guide](docs/INSTALLATION.md#7-enroll-a-linux--dji-modem-node).
+
+Start with a Linux relay and [Android setup](docs/ANDROID_SETUP.md); the Android node requires Android 10+ and suitable SMS permissions. A controller does not require its own SIM. SIM Hub is not a voice-call service or an OTP bypass; protected SMS and offline/OEM restrictions still apply. See [SMS modes](#sms-modes-and-response-time) and [security boundaries](#security-and-boundaries).
 
 ## Interface previews
 

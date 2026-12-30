@@ -12,7 +12,7 @@
 
 [![CI](https://github.com/blackkcold/simhub/actions/workflows/ci.yml/badge.svg)](https://github.com/blackkcold/simhub/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/blackkcold/simhub)](https://github.com/blackkcold/simhub/releases/latest)
-[![License](https://img.shields.io/github/license/blackkcold/simhub)](LICENSE)
+[![MITNC](https://img.shields.io/badge/license-MITNC--1.0-blue)](LICENSE)
 
 **[Stable 稳定版：APK + 服务器](https://github.com/blackkcold/simhub/releases/latest)** · **[Dev 测试版：APK + 服务器](https://github.com/blackkcold/simhub/releases)** · [双发布线部署指南](docs/RELEASE_CHANNELS.md) · [安装说明](docs/INSTALLATION.md)
 
@@ -157,7 +157,7 @@ Relay 无法读取短信和 Vault 明文；Passkey 用于认证，不代替 Vaul
 
 ## 文档
 
-[一键部署](docs/QUICKSTART.zh-CN.md) · [完整安装](docs/INSTALLATION.md) · [Android 设置](docs/ANDROID_SETUP.md) · [安全设计](docs/SECURITY_ARCHITECTURE.md) · [共享短信](docs/SHARED_SMS.md) · [架构与协议](docs/ARCHITECTURE.md) · [本地实验环境](docs/LOCAL_LAB.md) · [开源协议](LICENSE)
+[一键部署](docs/QUICKSTART.zh-CN.md) · [完整安装](docs/INSTALLATION.md) · [Android 设置](docs/ANDROID_SETUP.md) · [安全设计](docs/SECURITY_ARCHITECTURE.md) · [共享短信](docs/SHARED_SMS.md) · [架构与协议](docs/ARCHITECTURE.md) · [本地实验环境](docs/LOCAL_LAB.md) · [许可协议](LICENSE)
 
 ## 独立 P2P 测试分支
 
@@ -168,3 +168,7 @@ Relay 无法读取短信和 Vault 明文；Passkey 用于认证，不代替 Vaul
 详见 [测试指南](docs/p2p/TEST_GUIDE.zh-CN.md) 和 [协议边界](docs/p2p/PROTOCOL.md)。
 
 Stable / Dev 双发布线：P2P 仅供 Dev 测试；部署和签名更新完全隔离。参见[手册](docs/RELEASE_CHANNELS.md)。
+
+## 许可证
+
+本项目有权重新授权的自有源码采用 [MITNC-1.0](LICENSE)（`LicenseRef-MITNC-1.0`），为排除 Anthropic 的 MIT 风格源码公开许可，并非 OSI 认可的开源许可证。此前按 MIT 获得的副本与已发布版本仍保留既有授权。第三方代码（含内置 QRCode.js）与独立授权组件继续沿用各自许可证，详见 [第三方声明](THIRD_PARTY_NOTICES.md)。
